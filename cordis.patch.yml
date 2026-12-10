@@ -1,0 +1,6 @@
+# dsh-notify bundle patch：自用消息通知插件
+# 纯 insert(id/name)，可热挂载免重启。name 必须等于 package.json 的包名，
+# 否则 cordis 按包名 import 时会报 Cannot find package。
+- insert:
+    - id: dsh-notify
+      name: dsh-notify
