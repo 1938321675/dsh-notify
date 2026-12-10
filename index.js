@@ -81,6 +81,35 @@ export function apply(ctx, config = {}) {
    */
   const bySession = new Map()
 
+  /**
+   * 会话标题缓存：跨会话通知要标出「来自哪个会话」，否则并行任务时
+   * 分不清是哪件事发来的。取不到标题时回退到会话 id 前 8 位。
+   * 标题走 sessionTitle 服务（与 dsh-attention 的 resolveTitle 同源）。
+   */
+  const titleCache = new Map()
+  let sessionTitle = null
+  ctx.inject(['sessionTitle'], (scope2) => {
+    sessionTitle = scope2.sessionTitle
+    scope2.effect(() => () => { sessionTitle = null }, 'dsh-notify: session titles')
+  })
+  const titleOf = (sessionId) => {
+    if (titleCache.has(sessionId)) return titleCache.get(sessionId)
+    let title = ''
+    try {
+      const agent = ctx.get?.('sessions')?.get?.(sessionId)
+      const session = agent?.session ?? agent
+      title = String(
+        sessionTitle?.get?.(session)?.title
+        ?? session?.header?.title
+        ?? agent?.title
+        ?? '',
+      ).trim()
+    } catch { /* 取不到就退回 id 前缀 */ }
+    const label = clip(title, 24) || sessionId.slice(0, 8)
+    titleCache.set(sessionId, label)
+    return label
+  }
+
   const prune = (list) => {
     const now = Date.now()
     const kept = list.filter((item) => now - item.createdAt < MAX_AGE_MS)
@@ -98,6 +127,7 @@ export function apply(ctx, config = {}) {
       source: clip(source, 60),
       detail: clip(detail, 400),
       createdAt: now,
+      sessionId,
     }
     const list = bySession.get(sessionId) ?? []
     list.push(entry)
@@ -112,6 +142,7 @@ export function apply(ctx, config = {}) {
       appendFileSync(
         join(homedir(), '.dsh', 'dsh-notify.log'),
         `${new Date().toISOString()} ${message}\n`,
+        'utf8',
       )
     } catch { /* 日志写不进也不影响主流程 */ }
   }
@@ -181,7 +212,24 @@ export function apply(ctx, config = {}) {
       handler: (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const sessionId = url.searchParams.get('session') ?? ''
-        const items = sessionId ? prune(bySession.get(sessionId) ?? []) : []
+
+        // 本会话的通知排前面；其他会话的通知也一并给出，但带上来源标题，
+        // 让「在后台会话跑完的任务」也能在当前窗口看到，同时说得清来自哪里。
+        const own = sessionId ? prune(bySession.get(sessionId) ?? []) : []
+        const others = []
+        if (sessionId) {
+          for (const [sid, list] of bySession) {
+            if (sid === sessionId) continue
+            for (const item of prune(list)) {
+              if (Date.now() - item.createdAt >= MAX_AGE_MS) continue
+              others.push({ ...item, fromSession: titleOf(sid), foreign: true })
+            }
+          }
+          others.sort((a, b) => a.createdAt - b.createdAt)
+        }
+        const items = [...own.map((item) => ({ ...item, foreign: false })), ...others]
+          .slice(-MAX_NOTIFICATIONS)
+
         const payload = {
           v: 1,
           generatedAt: Date.now(),
@@ -290,4 +338,4 @@ export const name = 'dsh-notify'
  * 少了这一行，`ctx.inject(['tools'])` 的回调不会触发（apply 仍会执行，
  * 所以路由正常、工具却一直不进表）——dsh-meme 与 dsh-attention 都声明了它。
  */
-export const inject = ['tools', 'webServer']
+export const inject = ['tools', 'webServer', 'sessionTitle']

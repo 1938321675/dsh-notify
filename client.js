@@ -211,11 +211,12 @@ window.__ModuleLoader__.load({
         return root
       }
 
-      const dismiss = (id, el) => {
+      const dismiss = (id, el, ownerSession) => {
         dismissed.add(id)
         el?.remove()
         rendered.delete(id)
-        const session = currentSessionId()
+        // 跨会话的通知要删在它自己的会话桶里，否则删不掉。
+        const session = ownerSession || currentSessionId()
         if (!session) return
         // 只做宿主侧清理的尽力而为；失败不影响界面已经移除。
         try {
@@ -254,7 +255,7 @@ window.__ModuleLoader__.load({
         close.title = '关闭'
         close.setAttribute('aria-label', '关闭通知')
         close.textContent = '×'
-        close.addEventListener('click', () => dismiss(item.id, card))
+        close.addEventListener('click', () => dismiss(item.id, card, item.sessionId))
 
         head.append(dot, title, close)
         card.appendChild(head)
@@ -264,6 +265,14 @@ window.__ModuleLoader__.load({
           body.className = 'dshn-body'
           body.textContent = item.body
           card.appendChild(body)
+        }
+
+        // 来自其他会话的通知标出来源，避免并行任务时搞不清是哪件事。
+        if (item.foreign && item.fromSession) {
+          const meta = document.createElement('div')
+          meta.className = 'dshn-meta'
+          meta.textContent = `来自会话：${item.fromSession}`
+          card.appendChild(meta)
         }
         if (item.source) {
           const meta = document.createElement('div')
@@ -276,7 +285,7 @@ window.__ModuleLoader__.load({
         container.appendChild(card)
 
         const timer = item.timeoutSec > 0
-          ? setTimeout(() => dismiss(item.id, card), item.timeoutSec * 1000)
+          ? setTimeout(() => dismiss(item.id, card, item.sessionId), item.timeoutSec * 1000)
           : null
         rendered.set(item.id, { el: card, timer })
       }
