@@ -658,6 +658,7 @@ export function apply(ctx, config = {}) {
       timeoutSec: cfg.turnEndTimeoutSec,
       sticky: false,
       tag: tagOf('done', sessionId),
+      focusSessionId: sessionId,
     })
     diag(`turn/end 静默期后窗口仍不可见，发系统 Toast session=${sessionId} kind=${kind}`)
     recordTurnEnd({ sessionId, kind, title, body, visible, toastFired: true, skipped: '' })
