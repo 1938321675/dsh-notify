@@ -193,6 +193,16 @@ window.__ModuleLoader__.load({
       const rendered = new Map()
       let dismissed = new Set()
       let lastPollMs = DEFAULT_POLL_MS
+      /** 窗口当前是否聚焦且可见；最小化、切到别的软件或切到后台标签时为 false。 */
+      let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+      const syncFocusState = () => {
+        try {
+          windowFocused = document.visibilityState !== 'hidden'
+            && (typeof document.hasFocus !== 'function' || document.hasFocus())
+        } catch {
+          windowFocused = false
+        }
+      }
 
       const ensureStyle = () => {
         if (document.getElementById(STYLE_ID)) return
@@ -327,15 +337,21 @@ window.__ModuleLoader__.load({
       const poll = async () => {
         const session = currentSessionId()
         if (!session) {
-          // 没进会话时没有通知归属，清空界面避免显示别的会话的旧卡片。
+          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持焦点心跳最新。
+          syncFocusState()
+          try {
+            await fetch(absPath(`/dsh-notify/state?session=&focused=${windowFocused ? 1 : 0}`), { cache: 'no-store' })
+          } catch { /* 忽略 */ }
           rendered.clear()
           dismissed.clear()
           if (root) root.textContent = ''
           schedule()
           return
         }
+        syncFocusState()
         try {
-          const res = await fetch(absPath(`/dsh-notify/state?session=${encodeURIComponent(session)}`), {
+          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&focused=${windowFocused ? 1 : 0}`
+          const res = await fetch(absPath(query), {
             headers: { accept: 'application/json' },
             cache: 'no-store',
           })
@@ -360,8 +376,23 @@ window.__ModuleLoader__.load({
 
       // 首次挂载即开始轮询；ctx.effect 负责卸载清理，插件停用后不留残骸。
       ctx.effect(() => {
+        let focusReportTimer = null
+        const onFocusEvent = () => {
+          syncFocusState()
+          if (focusReportTimer) clearTimeout(focusReportTimer)
+          // 失焦立即告知宿主；聚焦由 1 秒轮询续期即可，避免来回切窗口多发请求。
+          if (!windowFocused) focusReportTimer = setTimeout(() => poll(), 150)
+        }
+        syncFocusState()
+        window.addEventListener('focus', syncFocusState)
+        window.addEventListener('blur', onFocusEvent)
+        document.addEventListener('visibilitychange', onFocusEvent)
         poll()
         return () => {
+          window.removeEventListener('focus', syncFocusState)
+          window.removeEventListener('blur', onFocusEvent)
+          document.removeEventListener('visibilitychange', onFocusEvent)
+          if (focusReportTimer) clearTimeout(focusReportTimer)
           if (timer) clearTimeout(timer)
           timer = null
           for (const entry of rendered.values()) {

@@ -13,6 +13,7 @@
  * 都用的同一条路（webServer.register + 客户端轮询），是这套宿主上被验证过的形态。
  */
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -22,6 +23,31 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 const MAX_NOTIFICATIONS = 50
 /** 通知在内存里最多保留多久，超过即淘汰，避免长时间运行的宿主无界增长。 */
 const MAX_AGE_MS = 24 * 60 * 60 * 1000
+/** 最后一次收到「窗口聚焦」上报超过该毫秒数，视为未聚焦（防止页面休眠后误以为还盯着窗口）。 */
+const FOCUS_STALE_MS = 10000
+/** 会话最后一条回复缓存上限，供回合结束时取摘要。 */
+const MAX_REPLY_CACHE = 200
+/** 同一 session 两次自动系统 Toast 的最小间隔，避免连续秒回刷屏。 */
+const TOAST_MIN_INTERVAL_MS = 2000
+
+/** WinRT Toast 用的固定 PowerShell AUMID（系统内置，免注册表改动）。 */
+const DEFAULT_TOAST_AUMID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+/** PowerShell 5.1 + WinRT ToastNotificationManager；XML 与 AUMID 走环境变量，避开代码页与引号转义。 */
+const TOAST_SCRIPT = `
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xmlText = [string]$env:DSH_NOTIFY_XML
+$aumid = [string]$env:DSH_NOTIFY_AUMID
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml($xmlText)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+`.trim()
+
+const xmlEscape = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
+}[ch]))
 
 const DEFAULT_CONFIG = {
   /** 距离窗口底部的偏移；DSH 底部有输入框，96px 是 task-progress 验证过的值。 */
@@ -32,9 +58,49 @@ const DEFAULT_CONFIG = {
   defaultTimeoutSec: 0,
   /** 最多同时显示几张卡片，超出后挤掉最旧的。 */
   maxVisible: 5,
+  /** 回合结束自动提醒总开关（窗口内浮层始终记录，窗口未聚焦时额外弹系统 Toast）。 */
+  notifyOnTurnEnd: true,
+  /** 回合出错结束（reason=error）也提醒；手动停止（aborted）始终不提醒。 */
+  notifyErrorTurn: true,
+  /** 子代理会话结束是否提醒。 */
+  notifySubagentTurnEnd: false,
+  /** 自动完成通知的页面卡片停留秒数；0 或负数表示常驻。系统 Toast 据此选 short/long。 */
+  turnEndTimeoutSec: 20,
+  /** 系统 Toast 是否播放默认提示音。 */
+  turnEndSound: true,
 }
 
 const LEVELS = new Set(['info', 'success', 'warn', 'error'])
+
+const isSubagentSession = (session) => {
+  const header = session?.header
+  return header?.origin === 'subagent' || Number(header?.delegationDepth) > 0
+}
+
+const textOfMessage = (message) => {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
+}
+
+const powershell51Path = () => {
+  const windir = process.env.windir || process.env.WINDIR || 'C:\\Windows'
+  return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+function buildToastXml({ title, body, launchUrl, sound, timeoutSec }) {
+  const duration = timeoutSec > 10 || timeoutSec <= 0 ? 'long' : 'short'
+  const launch = launchUrl
+    ? ` activationType="protocol" launch="${xmlEscape(launchUrl)}"`
+    : ''
+  const audio = sound ? '<audio src="ms-winsoundevent:Notification.Default"/>' : '<audio silent="true"/>'
+  const bodyNode = body ? `<text hint-maxLines="3">${xmlEscape(body)}</text>` : ''
+  return `<toast${launch} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${audio}</toast>`
+}
 
 const clip = (value, max) => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -67,11 +133,17 @@ const num = (value, fallback, min, max) => {
 }
 
 export function apply(ctx, config = {}) {
+  const bool = (value, fallback) => value === undefined ? fallback : Boolean(value)
   const cfg = {
     bottomOffset: num(config.bottomOffset, DEFAULT_CONFIG.bottomOffset, 0, 400),
     rightOffset: num(config.rightOffset, DEFAULT_CONFIG.rightOffset, 0, 400),
     defaultTimeoutSec: num(config.defaultTimeoutSec, DEFAULT_CONFIG.defaultTimeoutSec, 0, 3600),
     maxVisible: num(config.maxVisible, DEFAULT_CONFIG.maxVisible, 1, 20),
+    notifyOnTurnEnd: bool(config.notifyOnTurnEnd, DEFAULT_CONFIG.notifyOnTurnEnd),
+    notifyErrorTurn: bool(config.notifyErrorTurn, DEFAULT_CONFIG.notifyErrorTurn),
+    notifySubagentTurnEnd: bool(config.notifySubagentTurnEnd, DEFAULT_CONFIG.notifySubagentTurnEnd),
+    turnEndTimeoutSec: num(config.turnEndTimeoutSec, DEFAULT_CONFIG.turnEndTimeoutSec, -1, 3600),
+    turnEndSound: bool(config.turnEndSound, DEFAULT_CONFIG.turnEndSound),
   }
 
   /**
@@ -92,17 +164,17 @@ export function apply(ctx, config = {}) {
     sessionTitle = scope2.sessionTitle
     scope2.effect(() => () => { sessionTitle = null }, 'dsh-notify: session titles')
   })
-  const titleOf = (sessionId) => {
+  const titleOf = (sessionId, sessionObj) => {
     if (titleCache.has(sessionId)) return titleCache.get(sessionId)
     let title = ''
     try {
-      const agent = ctx.get?.('sessions')?.get?.(sessionId)
-      const session = agent?.session ?? agent
+      const found = sessionObj ?? ctx.get?.('sessions')?.get?.(sessionId)
+      const session = found?.session ?? found
       title = String(
         sessionTitle?.get?.(session)?.title
-        ?? session?.header?.title
-        ?? agent?.title
-        ?? '',
+        || session?.header?.title
+        || found?.title
+        || '',
       ).trim()
     } catch { /* 取不到就退回 id 前缀 */ }
     const label = clip(title, 24) || sessionId.slice(0, 8)
@@ -203,18 +275,170 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // ---- 会话完成自动提醒（turn/end → 页面浮层 + 未聚焦时系统 Toast） ----
+  // Client 每次轮询都如实带 focused=1/0：失焦立即上报清零（切走后立刻弹系统 Toast）；
+  // 只有长时间（10 秒）完全收不到任何轮询（页面休眠/卡死）才按未聚焦兜底处理。
+  let lastFocusReportAt = 0
+  let lastFocusReported = false
+  const isWindowFocused = () => lastFocusReported && Date.now() - lastFocusReportAt < FOCUS_STALE_MS
+
+  const lastReplyText = new Map()
+  const lastToastAtBySession = new Map()
+  const recentTurnEnds = []
+  const recordTurnEnd = (entry) => {
+    recentTurnEnds.push({ at: Date.now(), ...entry })
+    if (recentTurnEnds.length > 20) recentTurnEnds.shift()
+  }
+  let toastFallbackUrl = 'http://127.0.0.1:3080/'
+  ctx.on('session/event', (session, event) => {
+    if (event?.type === 'session/title' && session?.id) {
+      titleCache.delete(String(session.id))
+      return
+    }
+    if (event?.type !== 'assistant/message') return
+    const text = textOfMessage(event.data?.message)
+    const sid = String(session?.id ?? '')
+    if (sid && text) {
+      lastReplyText.delete(sid)
+      lastReplyText.set(sid, text)
+      while (lastReplyText.size > MAX_REPLY_CACHE) {
+        lastReplyText.delete(lastReplyText.keys().next().value)
+      }
+    }
+  }, { global: true })
+
+  ctx.effect(() => () => { lastReplyText.clear() }, 'dsh-notify: reply cache')
+
+  const isDesktopProfile = () => {
+    try {
+      return ctx.get?.('profileContext')?.name === 'desktop'
+    } catch {
+      return false
+    }
+  }
+
+  const fallbackLaunchUrl = (webServer) => {
+    const port = Number(webServer?.port)
+    return Number.isSafeInteger(port) && port > 0 && port <= 65535
+      ? `http://127.0.0.1:${port}/`
+      : 'http://127.0.0.1:3080/'
+  }
+
+  // 串行发送队列：同时结束多个会话时按顺序弹，且不会并发拉起一堆 PowerShell。
+  let toastChain = Promise.resolve()
+  let disposed = false
+  ctx.effect(() => () => { disposed = true }, 'dsh-notify: toast disposed')
+
+  const enqueueToast = (payload, launchUrl) => {
+    toastChain = toastChain.then(() => new Promise((resolve) => {
+      if (disposed || process.platform !== 'win32') return resolve()
+      const xml = buildToastXml({
+        ...payload,
+        launchUrl,
+        timeoutSec: cfg.turnEndTimeoutSec,
+      })
+      const encoded = Buffer.from(TOAST_SCRIPT, 'utf16le').toString('base64')
+      let child
+      try {
+        child = spawn(
+          powershell51Path(),
+          ['-NoProfile', '-STA', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+          {
+            env: { ...process.env, DSH_NOTIFY_XML: xml, DSH_NOTIFY_AUMID: DEFAULT_TOAST_AUMID },
+            windowsHide: true,
+            stdio: 'ignore',
+          },
+        )
+      } catch (error) {
+        diag(`Toast 启动失败: ${String(error?.message ?? error)}`)
+        return resolve()
+      }
+      const finish = () => setTimeout(resolve, 350)
+      child.once('exit', finish)
+      child.once('error', (error) => {
+        diag(`Toast 进程错误: ${String(error?.message ?? error)}`)
+        resolve()
+      })
+    })).catch(() => {})
+  }
+
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/end') return
+    const sessionId = String(session?.id ?? '')
+    const kind = event?.data?.reason?.kind ?? ''
+    const subagent = isSubagentSession(session)
+    if (!sessionId) return
+    if (!cfg.notifyOnTurnEnd) {
+      recordTurnEnd({ sessionId, kind, subagent, skipped: 'disabled' })
+      return
+    }
+    if (kind !== 'completed' && kind !== 'error') {
+      recordTurnEnd({ sessionId, kind, subagent, skipped: 'reason' })
+      return
+    }
+    if (kind === 'error' && !cfg.notifyErrorTurn) {
+      recordTurnEnd({ sessionId, kind, subagent, skipped: 'error-disabled' })
+      return
+    }
+    if (subagent && !cfg.notifySubagentTurnEnd) {
+      recordTurnEnd({ sessionId, kind, subagent, skipped: 'subagent' })
+      return
+    }
+
+    const title = kind === 'error'
+      ? `出错：${titleOf(sessionId, session)}`
+      : `已完成：${titleOf(sessionId, session)}`
+    let body = ''
+    if (kind === 'error') {
+      body = clip(event.data?.reason?.error?.message ?? '本轮对话异常结束', 140)
+    } else {
+      body = clip(lastReplyText.get(sessionId) ?? '本轮回复已生成', 140)
+    }
+
+    // 页面内浮层始终记录（自动消失，不常驻刷屏）；窗口未聚焦时再补系统 Toast。
+    addNotification({
+      sessionId,
+      title,
+      body,
+      level: kind === 'error' ? 'error' : 'success',
+      timeoutSec: cfg.turnEndTimeoutSec > 0 ? cfg.turnEndTimeoutSec : 0,
+      source: '会话完成',
+    })
+
+    const focused = isWindowFocused()
+    let toastFired = false
+    if (!focused) {
+      const now = Date.now()
+      const lastAt = lastToastAtBySession.get(sessionId) ?? 0
+      if (now - lastAt >= TOAST_MIN_INTERVAL_MS) {
+        lastToastAtBySession.set(sessionId, now)
+        toastFired = true
+        const launchUrl = isDesktopProfile() ? 'dsh://open' : toastFallbackUrl
+        diag(`turn/end 窗口未聚焦，发系统 Toast session=${sessionId} kind=${kind}`)
+        void enqueueToast({ title, body, sound: cfg.turnEndSound }, launchUrl)
+      }
+    }
+    recordTurnEnd({ sessionId, kind, subagent, title, body, focused, toastFired, skipped: toastFired ? '' : (focused ? 'focused' : 'rate-limit') })
+  }, { global: true })
+
   // ---- 供 Client 半边轮询的只读端点 ----
   // DSH 0.2.2-rc.2 起 webServer.register 的 auth 默认 'required'。浏览器同源
   // 轮询自带 Cookie，state/diag/dismiss 保持默认；脚本推送没有 Cookie，
   // 由 push 路由显式声明 anonymous 并以 loopbackOnly 限制本机来源。
   ctx.inject(['webServer'], (scope) => {
     const { webServer } = scope
+    toastFallbackUrl = fallbackLaunchUrl(webServer)
     scope.effect(() => webServer.register({
       kind: 'exact',
       path: '/dsh-notify/state',
       handler: (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const sessionId = url.searchParams.get('session') ?? ''
+        const focusedParam = url.searchParams.get('focused')
+        if (focusedParam !== null) {
+          lastFocusReported = focusedParam === '1'
+          lastFocusReportAt = Date.now()
+        }
 
         // 本会话的通知排前面；其他会话的通知也一并给出，但带上来源标题，
         // 让「在后台会话跑完的任务」也能在当前窗口看到，同时说得清来自哪里。
@@ -249,6 +473,30 @@ export function apply(ctx, config = {}) {
         res.end(JSON.stringify(payload))
       },
     }), 'dsh-notify: state endpoint')
+
+    // 本机只读诊断：查看窗口焦点上报与最近的 turn/end 提醒判定（不含通知正文之外的隐私外发）。
+    scope.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/dsh-notify/health',
+      auth: 'anonymous',
+      handler: (req, res) => {
+        if (!loopbackOnly(req)) {
+          res.writeHead(403).end()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify({
+          ok: true,
+          config: cfg,
+          focus: {
+            reported: lastFocusReported,
+            lastReportAgoMs: lastFocusReportAt ? Date.now() - lastFocusReportAt : null,
+            isWindowFocused: isWindowFocused(),
+          },
+          recentTurnEnds,
+        }))
+      },
+    }), 'dsh-notify: health endpoint')
 
     // 浏览器侧诊断上报：只写日志，不改任何状态。用于定位浮层不渲染的原因。
     scope.effect(() => webServer.register({

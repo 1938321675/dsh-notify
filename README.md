@@ -1,10 +1,17 @@
 # dsh-notify
 
-自用消息通知插件，给 DeepSeek Harness 用：agent 调用一次 `dsh_notify`，消息就弹在**DSH 窗口的右下角**。任意技能、脚本、定时任务都能复用。
+自用消息通知插件，给 DeepSeek Harness 用，包含两种提醒：
 
-## 为什么不用系统通知
+1. **手动/脚本通知（页面浮层）**：agent 调用 `dsh_notify` 或脚本 POST `/dsh-notify/push`，消息弹在 **DSH 窗口的右下角**。任意技能、脚本、定时任务都能复用。
+2. **会话完成自动提醒**：主会话每轮回复结束（`turn/end`）时自动提醒——
+   - **DSH 窗口正聚焦且可见**：只在 DSH 窗口右下角出页面浮层卡片，不弹系统通知打扰。
+   - **DSH 窗口最小化、缩到托盘或切到其他软件**：由宿主进程发出 **Windows 原生 Toast**（屏幕右下角，不受窗口最小化影响），同时在页面浮层里留一张自动消失的卡片。
+     - 点 Toast 会唤回并聚焦 DSH 主窗口（桌面版通过官方 `dsh://open` 协议，Web 版打开本机 Web 地址）。
+     - 默认正常完成（`completed`）和出错结束（`error`）都会提醒；手动点停止（`aborted`）不提醒；子代理会话默认不提醒。
 
-Windows Toast 的坐标是屏幕右下角。窗口化时它和 DSH 窗口根本不在一起，也没有关闭按钮、不能堆叠。本插件的浮层挂在 DSH 页面里，`position: fixed` 的参照系是浏览器视口，所以它始终贴在窗口右下角，窗口怎么缩放拖动都跟着走。
+## 为什么窗口内浮层不用系统通知
+
+手动通知强调「贴在 DSH 窗口的右下角」、位置随窗口缩放移动，所以挂在页面 DOM 上；而窗口最小化后页面浮层不可见、浏览器定时器也会被节流，因此会话完成提醒在未聚焦场景改由宿主进程直接发系统 Toast，两者互补。
 
 ## 安装
 
@@ -53,6 +60,13 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:<宿主端口>/dsh-notify/push' -Method
 | `rightOffset` | `20` | 距窗口右侧偏移 |
 | `defaultTimeoutSec` | `0` | 未指定 `timeout` 时的停留秒数；`0` 为常驻 |
 | `maxVisible` | `5` | 同时最多显示几张卡片，超出挤掉最旧的 |
+| `notifyOnTurnEnd` | `true` | 会话每轮结束自动提醒总开关（关闭后页面浮层与系统 Toast 都不再自动弹） |
+| `notifyErrorTurn` | `true` | 回合出错结束（`reason=error`）也自动提醒；手动停止始终不提醒 |
+| `notifySubagentTurnEnd` | `false` | 子代理会话结束是否也自动提醒 |
+| `turnEndTimeoutSec` | `20` | 自动完成提醒的页面卡片停留秒数，并决定系统 Toast 横幅档位（`>10` 秒或 `<=0` 用 long 档约 25 秒，否则 short 档约 7 秒） |
+| `turnEndSound` | `true` | 系统 Toast 是否播放默认提示音 |
+
+注意：系统 Toast 的横幅位置固定在屏幕右下角，且受 Windows「专注助手 / 勿扰」开关影响（勿扰开启时横幅进通知中心而不弹出）。
 
 ## 接口
 
@@ -64,6 +78,7 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:<宿主端口>/dsh-notify/push' -Method
 | `/dsh-notify/push` | POST | 脚本推一条通知 |
 | `/dsh-notify/dismiss` | POST | 关掉一条（浏览器点关闭时调用） |
 | `/dsh-notify/diag` | POST | 浏览器侧诊断上报，只写日志 |
+| `/dsh-notify/health` | GET | 本机只读诊断：返回窗口焦点上报状态与最近 20 条 `turn/end` 提醒判定记录 |
 
 通知按会话归属，但**不隔离**：查询某个会话时，本会话的通知排在最前，其他会话的通知也会一并返回并标出来源会话标题。这样技能在后台会话跑完时，你即使切到了别的会话也能看到那条提醒，同时知道它来自哪件事。
 
