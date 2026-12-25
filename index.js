@@ -64,8 +64,14 @@ const DEFAULT_CONFIG = {
   notifyErrorTurn: true,
   /** 子代理会话结束是否提醒。 */
   notifySubagentTurnEnd: false,
+  /** 提问 / 选择框等待回答时提醒（窗口聚焦时不弹）。 */
+  notifyQuestion: true,
+  /** 提权审批请求等待决定时提醒（窗口聚焦时不弹）。 */
+  notifyApproval: true,
   /** 自动完成通知的页面卡片停留秒数；0 或负数表示常驻。系统 Toast 据此选 short/long。 */
   turnEndTimeoutSec: 20,
+  /** 提问/审批等待系统 Toast 的停留秒数，默认 60 秒（到期进通知中心，不会一直挂横幅）。 */
+  waitNotifyTimeoutSec: 60,
   /** 系统 Toast 是否播放默认提示音。 */
   turnEndSound: true,
 }
@@ -92,14 +98,15 @@ const powershell51Path = () => {
   return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
-function buildToastXml({ title, body, launchUrl, sound, timeoutSec }) {
+function buildToastXml({ title, body, launchUrl, sound, timeoutSec, sticky = false }) {
   const duration = timeoutSec > 10 || timeoutSec <= 0 ? 'long' : 'short'
+  const scenario = sticky ? ' scenario="reminder"' : ''
   const launch = launchUrl
     ? ` activationType="protocol" launch="${xmlEscape(launchUrl)}"`
     : ''
   const audio = sound ? '<audio src="ms-winsoundevent:Notification.Default"/>' : '<audio silent="true"/>'
   const bodyNode = body ? `<text hint-maxLines="3">${xmlEscape(body)}</text>` : ''
-  return `<toast${launch} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${audio}</toast>`
+  return `<toast${launch}${scenario} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${audio}</toast>`
 }
 
 const clip = (value, max) => {
@@ -142,7 +149,10 @@ export function apply(ctx, config = {}) {
     notifyOnTurnEnd: bool(config.notifyOnTurnEnd, DEFAULT_CONFIG.notifyOnTurnEnd),
     notifyErrorTurn: bool(config.notifyErrorTurn, DEFAULT_CONFIG.notifyErrorTurn),
     notifySubagentTurnEnd: bool(config.notifySubagentTurnEnd, DEFAULT_CONFIG.notifySubagentTurnEnd),
+    notifyQuestion: bool(config.notifyQuestion, DEFAULT_CONFIG.notifyQuestion),
+    notifyApproval: bool(config.notifyApproval, DEFAULT_CONFIG.notifyApproval),
     turnEndTimeoutSec: num(config.turnEndTimeoutSec, DEFAULT_CONFIG.turnEndTimeoutSec, -1, 3600),
+    waitNotifyTimeoutSec: num(config.waitNotifyTimeoutSec, DEFAULT_CONFIG.waitNotifyTimeoutSec, 5, 3600),
     turnEndSound: bool(config.turnEndSound, DEFAULT_CONFIG.turnEndSound),
   }
 
@@ -335,7 +345,8 @@ export function apply(ctx, config = {}) {
       const xml = buildToastXml({
         ...payload,
         launchUrl,
-        timeoutSec: cfg.turnEndTimeoutSec,
+        timeoutSec: payload.timeoutSec ?? cfg.turnEndTimeoutSec,
+        sticky: payload.sticky === true,
       })
       const encoded = Buffer.from(TOAST_SCRIPT, 'utf16le').toString('base64')
       let child
@@ -421,6 +432,70 @@ export function apply(ctx, config = {}) {
     recordTurnEnd({ sessionId, kind, subagent, title, body, focused, toastFired, skipped: toastFired ? '' : (focused ? 'focused' : 'rate-limit') })
   }, { global: true })
 
+  // ---- 提问 / 审批等待介入提醒（waterfall 监听：只通知并放行 next()，不拦截原生卡片） ----
+  const recentWaitEvents = []
+  const notifyWait = (kind, session, title, body) => {
+    try {
+      const sessionId = String(session?.id ?? '')
+      if (!sessionId) return { skipped: 'no-session' }
+      const subagent = isSubagentSession(session)
+      if (subagent) return { skipped: 'subagent' }
+      const focused = isWindowFocused()
+      let toastFired = false
+      if (!focused) {
+        const now = Date.now()
+        const lastAt = lastToastAtBySession.get(sessionId) ?? 0
+        if (now - lastAt >= TOAST_MIN_INTERVAL_MS) {
+          lastToastAtBySession.set(sessionId, now)
+          toastFired = true
+          const launchUrl = isDesktopProfile() ? 'dsh://open' : toastFallbackUrl
+          diag(`${kind} 等待介入且窗口未聚焦，发系统 Toast session=${sessionId}`)
+          void enqueueToast({
+            title,
+            body,
+            sound: cfg.turnEndSound,
+            timeoutSec: cfg.waitNotifyTimeoutSec,
+            sticky: true,
+          }, launchUrl)
+        }
+      }
+      const entry = { at: Date.now(), kind, sessionId, title, body, focused, toastFired }
+      recentWaitEvents.push(entry)
+      if (recentWaitEvents.length > 20) recentWaitEvents.shift()
+      return entry
+    } catch (error) {
+      diag(`${kind} 提醒异常（已忽略，不影响原生提问/审批）: ${String(error?.message ?? error)}`)
+      return { error: String(error?.message ?? error) }
+    }
+  }
+
+  ctx.on('user-questions/request', async function (request, next) {
+    if (cfg.notifyQuestion && !request?.signal?.aborted) {
+      const session = request?.agent?.session ?? ctx.get?.('sessions')?.get?.(request?.agent?.id)
+      const questions = Array.isArray(request?.questions) ? request.questions : []
+      const first = questions[0]
+      const who = session ? titleOf(String(session.id), session) : '当前会话'
+      const countNote = questions.length > 1 ? `（共 ${questions.length} 题）` : ''
+      const title = `等待你回答：${who}`
+      const body = `${clip(first?.question || first?.header || '需要你做选择', 90)}${countNote}`
+      notifyWait('question', session, title, body)
+    }
+    return next()
+  })
+
+  ctx.on('approval/request', async function (req, next) {
+    if (cfg.notifyApproval && !req?.signal?.aborted) {
+      const session = req?.agent?.session ?? ctx.get?.('sessions')?.get?.(req?.agent?.id)
+      const who = session ? titleOf(String(session.id), session) : '当前会话'
+      const tool = req?.toolName ? String(req.toolName) : '工具'
+      const reason = clip(req?.displayReason?.zh || req?.displayReason?.en || req?.reason || '', 90)
+      const title = `等待审批：${who}`
+      const body = `${tool} 请求授权${reason ? `：${reason}` : ''}，点击通知回会话处理`
+      notifyWait('approval', session, title, body)
+    }
+    return next()
+  })
+
   // ---- 供 Client 半边轮询的只读端点 ----
   // DSH 0.2.2-rc.2 起 webServer.register 的 auth 默认 'required'。浏览器同源
   // 轮询自带 Cookie，state/diag/dismiss 保持默认；脚本推送没有 Cookie，
@@ -494,6 +569,7 @@ export function apply(ctx, config = {}) {
             isWindowFocused: isWindowFocused(),
           },
           recentTurnEnds,
+          recentWaitEvents,
         }))
       },
     }), 'dsh-notify: health endpoint')

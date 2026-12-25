@@ -8,6 +8,9 @@
    - **DSH 窗口最小化、缩到托盘或切到其他软件**：由宿主进程发出 **Windows 原生 Toast**（屏幕右下角，不受窗口最小化影响），同时在页面浮层里留一张自动消失的卡片。
      - 点 Toast 会唤回并聚焦 DSH 主窗口（桌面版通过官方 `dsh://open` 协议，Web 版打开本机 Web 地址）。
      - 默认正常完成（`completed`）和出错结束（`error`）都会提醒；手动点停止（`aborted`）不提醒；子代理会话默认不提醒。
+3. **提问与审批等待提醒（防止任务卡住没人知道）**：会话中途弹出「提问 / 选择框」（`ask_user_question`）或「提权审批」时——
+   - **DSH 窗口正聚焦**：不弹系统通知（你正看着窗口，直接操作原生卡片即可）。
+   - **DSH 窗口未聚焦或最小化**：立即在屏幕右下角弹 Windows 原生 Toast（显示问题摘要或请求授权的工具名，使用 reminder 提醒样式、默认停留 60 秒），点 Toast 唤回 DSH 窗口即可作答。子代理会话默认不弹。
 
 ## 为什么窗口内浮层不用系统通知
 
@@ -63,6 +66,9 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:<宿主端口>/dsh-notify/push' -Method
 | `notifyOnTurnEnd` | `true` | 会话每轮结束自动提醒总开关（关闭后页面浮层与系统 Toast 都不再自动弹） |
 | `notifyErrorTurn` | `true` | 回合出错结束（`reason=error`）也自动提醒；手动停止始终不提醒 |
 | `notifySubagentTurnEnd` | `false` | 子代理会话结束是否也自动提醒 |
+| `notifyQuestion` | `true` | 提问 / 选择框等待回答时，窗口未聚焦时弹系统提醒（子代理除外） |
+| `notifyApproval` | `true` | 提权审批等待决定时，窗口未聚焦时弹系统提醒（子代理除外） |
+| `waitNotifyTimeoutSec` | `60` | 提问 / 审批系统 Toast 的停留秒数（到期横幅收起，可在通知中心找到） |
 | `turnEndTimeoutSec` | `20` | 自动完成提醒的页面卡片停留秒数，并决定系统 Toast 横幅档位（`>10` 秒或 `<=0` 用 long 档约 25 秒，否则 short 档约 7 秒） |
 | `turnEndSound` | `true` | 系统 Toast 是否播放默认提示音 |
 
@@ -78,7 +84,7 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:<宿主端口>/dsh-notify/push' -Method
 | `/dsh-notify/push` | POST | 脚本推一条通知 |
 | `/dsh-notify/dismiss` | POST | 关掉一条（浏览器点关闭时调用） |
 | `/dsh-notify/diag` | POST | 浏览器侧诊断上报，只写日志 |
-| `/dsh-notify/health` | GET | 本机只读诊断：返回窗口焦点上报状态与最近 20 条 `turn/end` 提醒判定记录 |
+| `/dsh-notify/health` | GET | 本机只读诊断：返回窗口焦点上报状态、最近 20 条 `turn/end` 提醒判定和最近 20 条提问/审批提醒记录 |
 
 通知按会话归属，但**不隔离**：查询某个会话时，本会话的通知排在最前，其他会话的通知也会一并返回并标出来源会话标题。这样技能在后台会话跑完时，你即使切到了别的会话也能看到那条提醒，同时知道它来自哪件事。
 
