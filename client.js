@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
       const exports = module.exports
 
       function apply(ctx) {
-        earlyDiag('apply 被调用 v2.1（POST state + mainView + nav 修复）')
+        earlyDiag('apply 被调用')
         // 与 dsh-attention 一致：直接使用同源相对根路径，避免误拼子路径前缀导致请求落到静态资源服务器（400）。
         const APP_BASE = ''
         const absPath = (p) => p

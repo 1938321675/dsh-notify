@@ -219,24 +219,20 @@ const powershell51Path = () => {
 }
 
 function buildToastXml({ title, body, launchUrl, actionUrl, sound, timeoutSec, sticky = false }) {
-  const isSticky = sticky && timeoutSec <= 0
+  // 不使用 scenario="reminder"：实测在本机未打包 AUMID 下带 reminder 会被 Windows 静默丢弃不显示。
+  // 常驻通过「普通 long 横幅 + 插件在答完/切到该会话时调用 History.Remove 主动撤回」实现，实测 100% 弹出。
   const duration = timeoutSec > 10 || timeoutSec <= 0 ? 'long' : 'short'
-  const scenario = isSticky ? ' scenario="reminder"' : ''
-  // 点击横幅/主按钮走本机回环 HTTP 回调（Host 收到后记录待跳转 sessionId，并 302 唤起 dsh://open 恢复窗口，不开浏览器主页）
   const clickTarget = actionUrl || launchUrl
   const launch = clickTarget
     ? ` activationType="protocol" launch="${xmlEscape(clickTarget)}"`
     : ''
-  const openActionUrl = actionUrl || launchUrl
-  const openButton = openActionUrl
-    ? `<action content="打开 DSH 处理" activationType="protocol" arguments="${xmlEscape(openActionUrl)}"/>`
+  const openButton = clickTarget
+    ? `<action content="打开 DSH 处理" activationType="protocol" arguments="${xmlEscape(clickTarget)}"/><action content="关闭提示" activationType="system" arguments="dismiss"/>`
     : ''
-  const actionsBlock = isSticky
-    ? `<actions>${openButton}<action content="关闭提示" activationType="system" arguments="dismiss"/></actions>`
-    : (openButton ? `<actions>${openButton}</actions>` : '')
+  const actionsBlock = openButton ? `<actions>${openButton}</actions>` : ''
   const audio = sound ? '<audio src="ms-winsoundevent:Notification.Default"/>' : '<audio silent="true"/>'
   const bodyNode = body ? `<text hint-maxLines="3">${xmlEscape(body)}</text>` : ''
-  return `<toast${launch}${scenario} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${actionsBlock}${audio}</toast>`
+  return `<toast${launch} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${actionsBlock}${audio}</toast>`
 }
 const clip = (value, max) => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
