@@ -481,7 +481,7 @@ export function apply(ctx, config = {}) {
       notifyWait('question', session, title, body)
     }
     return next()
-  })
+  }, { global: true, prepend: true })
 
   ctx.on('approval/request', async function (req, next) {
     if (cfg.notifyApproval && !req?.signal?.aborted) {
@@ -494,7 +494,7 @@ export function apply(ctx, config = {}) {
       notifyWait('approval', session, title, body)
     }
     return next()
-  })
+  }, { global: true, prepend: true })
 
   // ---- 供 Client 半边轮询的只读端点 ----
   // DSH 0.2.2-rc.2 起 webServer.register 的 auth 默认 'required'。浏览器同源
@@ -667,3 +667,4 @@ export const name = 'dsh-notify'
  * 所以路由正常、工具却一直不进表）——dsh-meme 与 dsh-attention 都声明了它。
  */
 export const inject = ['tools', 'webServer', 'sessionTitle']
+
