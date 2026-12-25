@@ -13,10 +13,10 @@
  * 都用的同一条路（webServer.register + 客户端轮询），是这套宿主上被验证过的形态。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 /** 单条通知的存留上限。常驻卡片（timeout<=0）不受此限，由用户点关闭移除。 */
@@ -118,6 +118,44 @@ const textOfMessage = (message) => {
     .trim()
 }
 
+/** 协议处理脚本内嵌在插件代码里，启动时写到固定目录 ~/.dsh/dsh-notify-handler/，不受 unlag 临时加载目录影响。 */
+const HANDLER_DIR = () => join(homedir(), '.dsh', 'dsh-notify-handler')
+const PROTOCOL_NAME = 'dsh-notify'
+const HANDLER_PS1 = "param([string]$Uri)\n$ErrorActionPreference = 'SilentlyContinue'\nif (-not $Uri) { $Uri = [string]$env:DSH_NOTIFY_URI }\nif (-not $Uri -and $args.Count -gt 0) { $Uri = [string]$args[0] }\nif (-not $Uri) { exit 0 }\n$Uri = $Uri.Trim().Trim('\"')\n\n$logFile = Join-Path $env:USERPROFILE '.dsh\\dsh-notify-handler.log'\nfunction Write-Log([string]$msg) {\n  try { Add-Content -LiteralPath $logFile -Value (\"{0} {1}\" -f (Get-Date -Format o), $msg) -Encoding UTF8 } catch {}\n}\n\n$stripped = $Uri -replace '^dsh-notify:(//)?', ''\n$parts = @($stripped.Split('/') | Where-Object { $_ })\n$token = ''\n$port = 0\nif ($parts.Count -ge 2 -and $parts[0] -eq 'open') {\n  $token = [Uri]::UnescapeDataString($parts[1])\n  if ($parts[2] -match '^\\d{1,5}$') { $port = [int]$parts[2] }\n}\nif (-not $token -or $port -lt 1 -or $port -gt 65535) {\n  Write-Log (\"bad uri: \" + $Uri)\n  exit 1\n}\n\n$sessionId = ''\n$platform = 'desktop'\n$webUrl = 'http://127.0.0.1:' + $port\n\ntry {\n  $req = [System.Net.HttpWebRequest]::Create($webUrl + '/dsh-notify/open?t=' + [Uri]::EscapeDataString($token))\n  $req.Method = 'GET'\n  $req.Timeout = 8000\n  $req.AllowAutoRedirect = $false\n  $req.Accept = 'application/json'\n  $resp = $req.GetResponse()\n  $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())\n  $body = $reader.ReadToEnd()\n  $reader.Close()\n  $resp.Close()\n  $json = $body | ConvertFrom-Json\n  if ($json.sessionId) { $sessionId = [string]$json.sessionId }\n  if ($json.platform) { $platform = [string]$json.platform }\n  Write-Log (\"click ok token=$token sid=$sessionId platform=$platform\")\n} catch {\n  Write-Log (\"http callback failed: \" + $_.Exception.Message)\n}\n\nif ($platform -eq 'desktop') {\n  Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue\n  Start-Process 'dsh://open' | Out-Null\n} else {\n  $target = $webUrl + '/'\n  if ($sessionId) { $target += '#dshnotify=' + [Uri]::EscapeDataString($sessionId) }\n  Start-Process $target | Out-Null\n}\nexit 0\n"
+const HANDLER_VBS = "' Hidden launcher for dsh-notify:// protocol (path-only URI, no & so cmd never splits it).\nOption Explicit\nDim sh, ps, scriptDir, ps1, uri, cmd, q\nIf WScript.Arguments.Count < 1 Then WScript.Quit 0\nq = Chr(34)\nuri = Replace(WScript.Arguments(0), q, \"\")\nscriptDir = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, \"\\\"))\nps1 = scriptDir & \"open-handler.ps1\"\nSet sh = CreateObject(\"WScript.Shell\")\nps = sh.ExpandEnvironmentStrings(\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\")\ncmd = q & ps & q & \" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \" & q & ps1 & q & \" \" & q & uri & q\nsh.Run cmd, 0, False\n"
+
+/** 注册当前用户 HKCU 下的 dsh-notify:// 协议（免管理员），点击 Toast 时由隐藏 VBS+PowerShell 静默处理，绝不打开浏览器。 */
+function registerProtocolIfNeeded(diagFn) {
+  if (process.platform !== 'win32') return
+  try {
+    const dir = HANDLER_DIR()
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    const ps1Path = join(dir, 'open-handler.ps1')
+    const vbsPath = join(dir, 'dsh-notify-open.vbs')
+    writeFileSync(ps1Path, HANDLER_PS1, 'utf8')
+    writeFileSync(vbsPath, HANDLER_VBS, 'utf8')
+    const windir = process.env.windir || process.env.WINDIR || 'C:\\Windows'
+    const wscript = join(windir, 'System32', 'wscript.exe')
+    const key = 'HKCU\\Software\\Classes\\' + PROTOCOL_NAME
+    const command = '"' + wscript + '" //nologo //B "' + vbsPath + '" "%1"'
+    const runs = [
+      ['add', key, '/ve', '/d', 'URL:dsh-notify Protocol', '/f'],
+      ['add', key, '/v', 'URL Protocol', '/t', 'REG_SZ', '/d', '', '/f'],
+      ['add', key + '\\shell\\open\\command', '/ve', '/t', 'REG_SZ', '/d', command, '/f'],
+    ]
+    for (const args of runs) {
+      const r = spawnSync('reg', args, { windowsHide: true, encoding: 'utf8' })
+      if (r.status !== 0) diagFn('注册 dsh-notify 协议失败: ' + (r.stderr || r.status))
+    }
+    diagFn('已就绪 dsh-notify:// 静默协议回调处理')
+  } catch (e) {
+    diagFn('注册 dsh-notify 协议异常: ' + String(e?.message ?? e))
+  }
+}
+const buildProtocolUri = (token, webServerPort) => {
+  const port = Number(webServerPort)
+  return `dsh-notify://open/${encodeURIComponent(token)}/${Number.isInteger(port) && port > 0 ? port : ''}`
+}
 const powershell51Path = () => {
   const windir = process.env.windir || process.env.WINDIR || 'C:\\Windows'
   return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -454,7 +492,7 @@ export function apply(ctx, config = {}) {
   }
 
   const clickCallbacks = new Map() // clickToken -> { sessionId, expiresAt }
-  let localOrigin = ''
+  let currentWebPort = 0
   const showToast = ({ title, body, sound, timeoutSec, sticky, tag, focusSessionId }) => {
     // 限时 Toast 给 5 秒缓冲的 ExpirationTime，避免横幅卡住永不消失；常驻由 History.Remove 主动撤回。
     const expireSec = sticky || timeoutSec <= 0
@@ -462,7 +500,7 @@ export function apply(ctx, config = {}) {
       : Math.max(10, Math.ceil(timeoutSec * 1.5))
     const clickToken = focusSessionId ? randomUUID().slice(0, 8) : ''
     if (clickToken) clickCallbacks.set(clickToken, { sessionId: focusSessionId, expiresAt: Date.now() + 3600 * 1000 })
-    const actionUrl = clickToken && localOrigin ? `${localOrigin}/dsh-notify/open?t=${clickToken}` : ''
+    const actionUrl = clickToken ? buildProtocolUri(clickToken, currentWebPort) : ''
     void enqueueToastJob({
       mode: 'show',
       env: {
@@ -723,24 +761,30 @@ export function apply(ctx, config = {}) {
   ctx.inject(['webServer'], (scope) => {
     const { webServer } = scope
     toastFallbackUrl = fallbackLaunchUrl(webServer)
-    localOrigin = toastFallbackUrl.replace(/\/$/, '')
-    // 点击系统 Toast 的本机回环回调：记录待跳转 sessionId，并以 HTML 立即跳转 dsh://open 唤回桌面窗口（随后自动关闭标签）。
+    currentWebPort = Number(webServer.port) || 0
+    registerProtocolIfNeeded(diag)
     scope.effect(() => webServer.register({
       kind: 'exact',
       path: '/dsh-notify/open',
       auth: 'anonymous',
       handler: (req, res) => {
-        if (!loopbackOnly(req)) { res.writeHead(403).end(); return }
+        if (!loopbackOnly(req)) {
+          res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false }))
+          return
+        }
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const t = url.searchParams.get('t') ?? ''
         const item = clickCallbacks.get(t)
         clickCallbacks.delete(t)
         const targetSession = item && item.expiresAt > Date.now() ? item.sessionId : ''
         if (targetSession) queueNavigation(targetSession)
-        const desktop = isDesktopProfile()
-        const targetUrl = desktop ? 'dsh://open' : `${toastFallbackUrl}#dshnotify=${encodeURIComponent(targetSession)}`
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-        res.end(`<!doctype html><meta charset="utf-8"><title>正在回到 DSH…</title><p>正在唤起 DeepSeek Harness…</p><script>(function(){location.href=${JSON.stringify(targetUrl)};setTimeout(function(){try{window.close()}catch(e){}},800)})();</script>`)
+        diag(`Toast 点击回调 token=${t} targetSession=${targetSession}`)
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify({
+          ok: true,
+          sessionId: targetSession,
+          platform: isDesktopProfile() ? 'desktop' : 'web',
+        }))
       },
     }), 'dsh-notify: open callback endpoint')
     scope.effect(() => webServer.register({
