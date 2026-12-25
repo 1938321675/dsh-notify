@@ -160,8 +160,9 @@ window.__ModuleLoader__.load({
 
       function apply(ctx) {
         earlyDiag('apply 被调用')
-        const APP_BASE = detectAppBase()
-        const absPath = (p) => (APP_BASE && p.startsWith('/') ? APP_BASE + p : p)
+        // 与 dsh-attention 一致：直接使用同源相对根路径，避免误拼子路径前缀导致请求落到静态资源服务器（400）。
+        const APP_BASE = ''
+        const absPath = (p) => p
 
       /** 诊断上报：把浏览器侧的判断结果写到宿主日志，定位浮层不显示的原因。 */
       const report = (message) => {
@@ -337,17 +338,29 @@ window.__ModuleLoader__.load({
         }
       }
 
+      let lastNavRequested = ''
+      let lastNavAt = 0
       const openTargetSession = (sessionId) => {
-        if (!sessionId || sessionId === currentSessionId()) return
+        if (!sessionId) return
+        const now = Date.now()
+        // 同一条导航指令 1.5 秒内不重复调用，防止抖动
+        if (sessionId === lastNavRequested && now - lastNavAt < 1500) return
+        lastNavRequested = sessionId
+        lastNavAt = now
         try {
-          // 使用 ctx.get 可选获取服务，避免在未显式声明 inject 时被宿主上下文代理拦截。
-          const uiWorkspace = ctx.get?.('uiWorkspace')
+          const uiWorkspace = ctx.uiWorkspace ?? ctx.get?.('uiWorkspace')
+          report(`执行跳转 uiWorkspace=${typeof uiWorkspace} openSession=${typeof uiWorkspace?.openSession} target=${sessionId}`)
           if (typeof uiWorkspace?.openSession === 'function') {
             uiWorkspace.openSession(sessionId)
+            setTimeout(() => report(`跳转后 currentSessionId=${currentSessionId()} 目标=${sessionId}`), 500)
             return
           }
           const sessions = ctx.sessions ?? ctx.get?.('sessions')
-          if (typeof sessions?.open === 'function') sessions.open(sessionId)
+          if (typeof sessions?.open === 'function') {
+            sessions.open(sessionId)
+            return
+          }
+          report('未找到可用的 openSession 方法')
         } catch (error) {
           report(`openSession 失败: ${error?.message ?? error}`)
         }
@@ -390,7 +403,7 @@ window.__ModuleLoader__.load({
           // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持可见性心跳最新，并接收跳转指令。
           syncFocusState()
           try {
-            const res = await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`), { cache: 'no-store' })
+            const res = await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}&current=`), { cache: 'no-store' })
             if (res.ok) applyState(await res.json())
           } catch { /* 忽略 */ }
           rendered.clear()
@@ -409,7 +422,8 @@ window.__ModuleLoader__.load({
           if (res.ok) {
             applyState(await res.json())
           } else {
-            report(`state 非 200: ${res.status}`)
+            const txt = await res.text().catch(() => '')
+            report(`state 非 200: ${res.status} url=${absPath(query)} body=${txt.slice(0, 120)}`)
           }
         } catch (e) {
           report(`state 请求失败: ${e?.message ?? e}`)

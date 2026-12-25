@@ -417,15 +417,13 @@ export function apply(ctx, config = {}) {
 
   // ---- 当前查看的会话跟踪（由客户端上报 current=<sessionId>）与点击横幅后的待跳转请求 ----
   const clientCurrentSession = new Map() // clientId -> { sessionId, at }
-  /** 任一可见客户端正在查看的会话集合（判断提问是否来自用户当前正在看的会话）。 */
+  /** 当前正在查看的会话集合：以客户端上报的 current 会话心跳新鲜（10 秒内）为准，与窗口最小化状态在提醒逻辑里组合判断。 */
   const currentViewedSessions = () => {
     const now = Date.now()
     const set = new Set()
     for (const [cid, info] of clientCurrentSession) {
-      if (now - info.at >= VISIBILITY_STALE_MS) { clientCurrentSession.delete(cid); continue }
-      // 只有该客户端当前可见时，它看的会话才算「用户正盯着看的会话」
-      const vis = clientVisibility.get(cid)
-      if (vis?.visible && info.sessionId) set.add(info.sessionId)
+      if (now - info.at >= 10000) { clientCurrentSession.delete(cid); continue }
+      if (info.sessionId) set.add(info.sessionId)
     }
     return set
   }
@@ -882,17 +880,17 @@ export function apply(ctx, config = {}) {
         const items = [...own.map((item) => ({ ...item, foreign: false })), ...others]
           .slice(-MAX_NOTIFICATIONS)
 
-        // 下发一次性跳转指令（取走即清，防止刷新后重复跳）
+        // 下发跳转指令：在 5 秒有效期内每次轮询都带上，客户端切到该会话后上报 current 一致即自动停止下发，
+        // 避免窗口最小化/刚恢复时第一次请求被节流导致单次指令丢失。
         let navSession = ''
-        const navCid = url.searchParams.get('cid') || ''
+        const nowMs = Date.now()
         for (const [token, nav] of pendingNavigations) {
-          if (Date.now() > nav.expiresAt) { pendingNavigations.delete(token); continue }
-          if (!nav.consumedBy || nav.consumedBy === navCid) {
-            navSession = nav.sessionId
-            if (navCid) nav.consumedBy = navCid
-            pendingNavigations.delete(token)
-            break
-          }
+          if (nowMs > nav.expiresAt) { pendingNavigations.delete(token); continue }
+          // 如果发起请求的客户端当前已经在看目标会话，则这条导航已完成
+          const reportedCurrent = clientCurrentSession.get(navCid)?.sessionId || ''
+          if (reportedCurrent && reportedCurrent === nav.sessionId) { pendingNavigations.delete(token); continue }
+          navSession = nav.sessionId
+          break
         }
         const payload = {
           v: 1,
