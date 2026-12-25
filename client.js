@@ -176,15 +176,23 @@ window.__ModuleLoader__.load({
         } catch { /* 诊断失败不影响主流程 */ }
       }
 
-      /** 当前会话 id：与 dsh-attention 的取法一致，先 uiSession 再 sessions。 */
+      /** 当前正在主视图查看的会话 id：采用官方 dsh-client-ui-workspace 的 currentRowSessionId（retainedBy.mainView）口径。 */
       const currentSessionId = () => {
         try {
-          // 这两个服务不强制注入：缺席时只是取不到会话，不该让整个插件起不来。
-          const uiSession = ctx.uiSession ?? ctx.get?.('uiSession')
-          const cur = uiSession?.adapter?.current?.getSnapshot?.()
-          if (cur) return cur.key || ''
           const sessions = ctx.sessions ?? ctx.get?.('sessions')
-          return sessions?.list?.getSnapshot?.()?.current || ''
+          const list = sessions?.list?.getSnapshot?.()
+          if (list?.byId) {
+            let row = Object.values(list.byId).find((r) => (r?.retainedBy?.mainView ?? 0) > 0)
+            const seen = new Set()
+            while (row && (row.origin === 'subagent' || row.origin === 'side') && row.parentId !== undefined && !seen.has(row.id)) {
+              seen.add(row.id)
+              const parent = list.byId[row.parentId]
+              if (!parent) break
+              row = parent
+            }
+            if (row?.id) return row.id
+          }
+          return list?.current || ''
         } catch {
           return ''
         }
