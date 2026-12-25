@@ -17,6 +17,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
+import { createRequire } from 'node:module'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 /** 单条通知的存留上限。常驻卡片（timeout<=0）不受此限，由用户点关闭移除。 */
@@ -156,6 +157,62 @@ const buildProtocolUri = (token, webServerPort) => {
   const port = Number(webServerPort)
   return `dsh-notify://open/${encodeURIComponent(token)}/${Number.isInteger(port) && port > 0 ? port : ''}`
 }
+/**
+ * Win32 原生窗口探测器：直接查 DSH 主窗口是否最小化（IsIconic）或隐藏（!IsWindowVisible）。
+ * 页面 document.visibilityState 在 Electron 最小化时可能仍是 visible，系统 API 才是权威。
+ * 懒加载 koffi，任何失败都返回 null 回退到客户端上报，绝不影响主流程。
+ */
+let nativeWinChecker // undefined=未初始化，null=不可用，function=可用
+let nativeWinError = ''
+function getNativeWindowChecker() {
+  if (nativeWinChecker !== undefined) return nativeWinChecker
+  nativeWinChecker = null
+  if (process.platform !== 'win32') return null
+  try {
+    // 宿主自带 koffi 位于 app.asar/dsh/node_modules/koffi，用绝对路径锚点解析最稳
+    const candidates = []
+    if (process.resourcesPath) {
+      candidates.push(join(process.resourcesPath, 'app.asar', 'dsh', 'package.json'))
+    }
+    candidates.push('C:\\Users\\Administrator\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh\\package.json')
+    let koffi = null
+    for (const anchor of candidates) {
+      try { koffi = createRequire(anchor)('koffi'); if (koffi?.load) break } catch (e) { nativeWinError = String(e?.message ?? e) }
+    }
+    if (!koffi?.load) return null
+    const user32 = koffi.load('user32.dll')
+    const IsIconic = user32.func('bool IsIconic(void *hWnd)')
+    const IsWindowVisible = user32.func('bool IsWindowVisible(void *hWnd)')
+    const GetWindowTextW = user32.func('int GetWindowTextW(void *hWnd, void *buf, int max)')
+    const EnumWindows = user32.func('bool EnumWindows(void *cb, intptr lParam)')
+    const protoCb = koffi.proto(`bool EnumCb_${randomUUID().replace(/-/g, '').slice(0, 10)}(void *hWnd, intptr lParam)`)
+    const checker = () => {
+      let foundAny = false
+      let anyShown = false
+      const buf = Buffer.alloc(512)
+      const cb = koffi.register((hWnd) => {
+        buf.fill(0)
+        const len = GetWindowTextW(hWnd, buf, 255)
+        if (len <= 0) return true
+        const title = buf.toString('utf16le', 0, len * 2)
+        if (title.endsWith(' — DeepSeek Harness') || title.endsWith(' - DeepSeek Harness')) {
+          foundAny = true
+          if (IsWindowVisible(hWnd) && !IsIconic(hWnd)) anyShown = true
+        }
+        return true
+      }, koffi.pointer(protoCb))
+      try { EnumWindows(cb, 0) } finally { try { koffi.unregister(cb) } catch {} }
+      if (!foundAny) return null // 没找到 DSH 主窗口时不据此判断（回退客户端上报）
+      return anyShown
+    }
+    nativeWinChecker = checker
+  } catch (e) {
+    nativeWinError = String(e?.stack ?? e)
+    nativeWinChecker = null
+  }
+  return nativeWinChecker
+}
+
 const powershell51Path = () => {
   const windir = process.env.windir || process.env.WINDIR || 'C:\\Windows'
   return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -390,6 +447,14 @@ export function apply(ctx, config = {}) {
     }
   }
   const isWindowVisible = () => {
+    // 优先使用 Win32 原生窗口状态（IsIconic 最小化 / IsWindowVisible 隐藏，系统级绝对准确）
+    try {
+      const check = getNativeWindowChecker()
+      if (check) {
+        const result = check()
+        if (result !== null && result !== undefined) return Boolean(result)
+      }
+    } catch { /* 回退客户端上报 */ }
     pruneClients()
     for (const info of clientVisibility.values()) {
       if (info.visible) return true
@@ -864,6 +929,8 @@ export function apply(ctx, config = {}) {
           focus: {
             clients: Object.fromEntries(clientVisibility),
             isWindowVisible: isWindowVisible(),
+            nativeCheckerActive: Boolean(getNativeWindowChecker()),
+            nativeWinError,
             pendingTurnSessions: [...pendingTurnTimers.keys()],
             currentViewedSessions: [...currentViewedSessions()],
           },
