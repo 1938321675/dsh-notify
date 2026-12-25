@@ -193,14 +193,19 @@ window.__ModuleLoader__.load({
       const rendered = new Map()
       let dismissed = new Set()
       let lastPollMs = DEFAULT_POLL_MS
-      /** 窗口当前是否聚焦且可见；最小化、切到别的软件或切到后台标签时为 false。 */
-      let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+      /** 当前页面实例唯一 id，防止多个窗口/标签页互相覆盖可见状态。 */
+      const CLIENT_ID = (crypto?.randomUUID?.() || Math.random().toString(36).slice(2))
+      /**
+       * 窗口是否可见（未最小化、未隐藏）。
+       * 注意：刻意不看 document.hasFocus()——窗口在屏幕上开着但焦点在别的软件时，
+       * 页面右下角浮层照样能看到，不该再额外弹系统 Toast。
+       */
+      let windowVisible = typeof document.visibilityState !== 'string' || document.visibilityState !== 'hidden'
       const syncFocusState = () => {
         try {
-          windowFocused = document.visibilityState !== 'hidden'
-            && (typeof document.hasFocus !== 'function' || document.hasFocus())
+          windowVisible = typeof document.visibilityState !== 'string' || document.visibilityState !== 'hidden'
         } catch {
-          windowFocused = false
+          windowVisible = false
         }
       }
 
@@ -337,10 +342,10 @@ window.__ModuleLoader__.load({
       const poll = async () => {
         const session = currentSessionId()
         if (!session) {
-          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持焦点心跳最新。
+          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持可见性心跳最新。
           syncFocusState()
           try {
-            await fetch(absPath(`/dsh-notify/state?session=&focused=${windowFocused ? 1 : 0}`), { cache: 'no-store' })
+            await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`), { cache: 'no-store' })
           } catch { /* 忽略 */ }
           rendered.clear()
           dismissed.clear()
@@ -350,7 +355,7 @@ window.__ModuleLoader__.load({
         }
         syncFocusState()
         try {
-          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&focused=${windowFocused ? 1 : 0}`
+          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`
           const res = await fetch(absPath(query), {
             headers: { accept: 'application/json' },
             cache: 'no-store',
@@ -380,16 +385,16 @@ window.__ModuleLoader__.load({
         const onFocusEvent = () => {
           syncFocusState()
           if (focusReportTimer) clearTimeout(focusReportTimer)
-          // 失焦立即告知宿主；聚焦由 1 秒轮询续期即可，避免来回切窗口多发请求。
-          if (!windowFocused) focusReportTimer = setTimeout(() => poll(), 150)
+          // 可见性变化立即告知宿主（150ms 内合并连续事件），让恢复窗口后也能马上撤回常驻横幅。
+          focusReportTimer = setTimeout(() => poll(), 150)
         }
         syncFocusState()
-        window.addEventListener('focus', syncFocusState)
+        window.addEventListener('focus', onFocusEvent)
         window.addEventListener('blur', onFocusEvent)
         document.addEventListener('visibilitychange', onFocusEvent)
         poll()
         return () => {
-          window.removeEventListener('focus', syncFocusState)
+          window.removeEventListener('focus', onFocusEvent)
           window.removeEventListener('blur', onFocusEvent)
           document.removeEventListener('visibilitychange', onFocusEvent)
           if (focusReportTimer) clearTimeout(focusReportTimer)

@@ -12,7 +12,7 @@
  * 数据传递刻意走 HTTP 轮询而不是私有推送接口：dsh-attention 与 dsh-task-progress
  * 都用的同一条路（webServer.register + 客户端轮询），是这套宿主上被验证过的形态。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -23,26 +23,49 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 const MAX_NOTIFICATIONS = 50
 /** 通知在内存里最多保留多久，超过即淘汰，避免长时间运行的宿主无界增长。 */
 const MAX_AGE_MS = 24 * 60 * 60 * 1000
-/** 最后一次收到「窗口聚焦」上报超过该毫秒数，视为未聚焦（防止页面休眠后误以为还盯着窗口）。 */
-const FOCUS_STALE_MS = 10000
+/** 最后一次收到「窗口可见」上报超过该毫秒数，视为不可见（防止页面休眠后误以为窗口还开着）。 */
+const VISIBILITY_STALE_MS = 15000
+/** 回合结束后等待续跑的静默期：期间有新一轮 turn/start 则合并，真正停下才提醒一次。 */
+const TURN_SETTLE_QUIET_MS = 3000
 /** 会话最后一条回复缓存上限，供回合结束时取摘要。 */
 const MAX_REPLY_CACHE = 200
-/** 同一 session 两次自动系统 Toast 的最小间隔，避免连续秒回刷屏。 */
-const TOAST_MIN_INTERVAL_MS = 2000
+/** Toast 分组名（用于按组撤回）。 */
+const TOAST_GROUP = 'dshnotify'
 
 /** WinRT Toast 用的固定 PowerShell AUMID（系统内置，免注册表改动）。 */
 const DEFAULT_TOAST_AUMID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
 
-/** PowerShell 5.1 + WinRT ToastNotificationManager；XML 与 AUMID 走环境变量，避开代码页与引号转义。 */
+/**
+ * WinRT Toast 增删脚本（PowerShell 5.1 + WinRT ToastNotificationManager）。
+ * 参数全部走环境变量，避开中文代码页与引号转义。
+ * 支持：
+ *   - Show：设置 Tag / Group / ExpirationTime，配合 reminder 场景实现「常驻直到撤回」或「严格到期消失」；
+ *   - Remove：按 Tag + Group 把已弹出的横幅从屏幕和通知中心一并移除。
+ */
 const TOAST_SCRIPT = `
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$xmlText = [string]$env:DSH_NOTIFY_XML
 $aumid = [string]$env:DSH_NOTIFY_AUMID
+$group = [string]$env:DSH_NOTIFY_GROUP
+$tag = [string]$env:DSH_NOTIFY_TAG
+$mode = [string]$env:DSH_NOTIFY_MODE
+$hist = [Windows.UI.Notifications.ToastNotificationManager]::History
+if ($mode -eq 'remove') {
+  if ($tag) { $hist.Remove($tag, $group, $aumid) } else { $hist.Clear($aumid) }
+  exit 0
+}
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml($xmlText)
+$xml.LoadXml([string]$env:DSH_NOTIFY_XML)
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+if ($tag) { $toast.Tag = $tag }
+if ($group) { $toast.Group = $group }
+$expireSec = 0
+try { $expireSec = [int]$env:DSH_NOTIFY_EXPIRE_SEC } catch { $expireSec = 0 }
+if ($expireSec -gt 0) {
+  $toast.ExpirationTime = [DateTimeOffset]::Now.AddSeconds($expireSec)
+}
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid)
+$notifier.Show($toast)
 `.trim()
 
 const xmlEscape = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -64,10 +87,12 @@ const DEFAULT_CONFIG = {
   notifyErrorTurn: true,
   /** 子代理会话结束是否提醒。 */
   notifySubagentTurnEnd: false,
-  /** 提问 / 选择框等待回答时提醒（窗口聚焦时不弹）。 */
+  /** 提问 / 选择框等待回答时提醒（窗口可见时不弹）。 */
   notifyQuestion: true,
-  /** 提权审批请求等待决定时提醒（窗口聚焦时不弹）。 */
+  /** 提权审批请求等待决定时提醒（窗口可见时不弹）。 */
   notifyApproval: true,
+  /** 回合结束后等待连续轮次的静默秒数（期间继续跑则合并，不重复弹通知）。 */
+  turnSettleQuietMs: 3000,
   /** 自动完成通知的页面卡片停留秒数；0 或负数表示常驻。系统 Toast 据此选 short/long。 */
   turnEndTimeoutSec: 20,
   /** 提问/审批等待系统 Toast 的展示方式：0（默认）= 常驻横幅直到手动点击或关闭；正数按秒取系统横幅档（>10 秒约 25s，<=10 秒约 7s）。 */
@@ -159,6 +184,7 @@ export function apply(ctx, config = {}) {
     notifySubagentTurnEnd: bool(config.notifySubagentTurnEnd, DEFAULT_CONFIG.notifySubagentTurnEnd),
     notifyQuestion: bool(config.notifyQuestion, DEFAULT_CONFIG.notifyQuestion),
     notifyApproval: bool(config.notifyApproval, DEFAULT_CONFIG.notifyApproval),
+    turnSettleQuietMs: num(config.turnSettleQuietMs, DEFAULT_CONFIG.turnSettleQuietMs, 0, 60000),
     turnEndTimeoutSec: num(config.turnEndTimeoutSec, DEFAULT_CONFIG.turnEndTimeoutSec, -1, 3600),
     waitNotifyTimeoutSec: num(config.waitNotifyTimeoutSec, DEFAULT_CONFIG.waitNotifyTimeoutSec, 0, 86400),
     turnEndSound: bool(config.turnEndSound, DEFAULT_CONFIG.turnEndSound),
@@ -293,21 +319,53 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  // ---- 会话完成自动提醒（turn/end → 页面浮层 + 未聚焦时系统 Toast） ----
-  // Client 每次轮询都如实带 focused=1/0：失焦立即上报清零（切走后立刻弹系统 Toast）；
-  // 只有长时间（10 秒）完全收不到任何轮询（页面休眠/卡死）才按未聚焦兜底处理。
-  let lastFocusReportAt = 0
-  let lastFocusReported = false
-  const isWindowFocused = () => lastFocusReported && Date.now() - lastFocusReportAt < FOCUS_STALE_MS
+  // ---- 窗口可见性跟踪（只有最小化/不可见才弹系统 Toast；窗口开着即使失焦也只出页面卡片） ----
+  // 按 clientId 分别记录，避免多个浏览器/窗口里某个后台标签页的轮询把可见状态覆盖掉。
+  const clientVisibility = new Map() // clientId -> { visible, at }
+  const pruneClients = () => {
+    const now = Date.now()
+    for (const [id, info] of clientVisibility) {
+      if (now - info.at >= VISIBILITY_STALE_MS) clientVisibility.delete(id)
+    }
+  }
+  const isWindowVisible = () => {
+    pruneClients()
+    for (const info of clientVisibility.values()) {
+      if (info.visible) return true
+    }
+    return false
+  }
+  const recordVisibility = (url) => {
+    // 兼容旧参数 focused，同时优先使用新参数 visible
+    const raw = url.searchParams.get('visible') ?? url.searchParams.get('focused')
+    if (raw === null) return
+    const cid = url.searchParams.get('cid') || '_default'
+    const now = Date.now()
+    // 同一 clientId 覆盖旧值；超时的其他客户端在 pruneClients 中淘汰
+    clientVisibility.set(cid, { visible: raw === '1' || raw === 'true', at: now })
+    pruneClients()
+  }
 
   const lastReplyText = new Map()
-  const lastToastAtBySession = new Map()
   const recentTurnEnds = []
   const recordTurnEnd = (entry) => {
     recentTurnEnds.push({ at: Date.now(), ...entry })
     if (recentTurnEnds.length > 20) recentTurnEnds.shift()
   }
   let toastFallbackUrl = 'http://127.0.0.1:3080/'
+  const isDesktopProfile = () => {
+    try {
+      return ctx.get?.('profileContext')?.name === 'desktop'
+    } catch {
+      return false
+    }
+  }
+  const fallbackLaunchUrl = (webServer) => {
+    const port = Number(webServer?.port)
+    return Number.isSafeInteger(port) && port > 0 && port <= 65535
+      ? `http://127.0.0.1:${port}/`
+      : 'http://127.0.0.1:3080/'
+  }
   ctx.on('session/event', (session, event) => {
     if (event?.type === 'session/title' && session?.id) {
       titleCache.delete(String(session.id))
@@ -325,68 +383,251 @@ export function apply(ctx, config = {}) {
     }
   }, { global: true })
 
-  ctx.effect(() => () => { lastReplyText.clear() }, 'dsh-notify: reply cache')
-
-  const isDesktopProfile = () => {
-    try {
-      return ctx.get?.('profileContext')?.name === 'desktop'
-    } catch {
-      return false
-    }
-  }
-
-  const fallbackLaunchUrl = (webServer) => {
-    const port = Number(webServer?.port)
-    return Number.isSafeInteger(port) && port > 0 && port <= 65535
-      ? `http://127.0.0.1:${port}/`
-      : 'http://127.0.0.1:3080/'
-  }
-
-  // 串行发送队列：同时结束多个会话时按顺序弹，且不会并发拉起一堆 PowerShell。
+  // ---- WinRT Toast 串行队列（支持 Show / Remove，带 ExpirationTime 与 Tag 去重） ----
   let toastChain = Promise.resolve()
   let disposed = false
   ctx.effect(() => () => { disposed = true }, 'dsh-notify: toast disposed')
 
-  const enqueueToast = (payload, launchUrl) => {
-    toastChain = toastChain.then(() => new Promise((resolve) => {
-      if (disposed || process.platform !== 'win32') return resolve()
-      const xml = buildToastXml({
-        ...payload,
-        launchUrl,
-        timeoutSec: payload.timeoutSec ?? cfg.turnEndTimeoutSec,
-        sticky: payload.sticky === true,
-      })
-      const encoded = Buffer.from(TOAST_SCRIPT, 'utf16le').toString('base64')
-      let child
-      try {
-        child = spawn(
-          powershell51Path(),
-          ['-NoProfile', '-STA', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-          {
-            env: { ...process.env, DSH_NOTIFY_XML: xml, DSH_NOTIFY_AUMID: DEFAULT_TOAST_AUMID },
-            windowsHide: true,
-            stdio: 'ignore',
+  const runToastScript = (mode, envExtra) => new Promise((resolve) => {
+    if (disposed || process.platform !== 'win32') return resolve()
+    const encoded = Buffer.from(TOAST_SCRIPT, 'utf16le').toString('base64')
+    let child
+    try {
+      child = spawn(
+        powershell51Path(),
+        ['-NoProfile', '-STA', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        {
+          env: {
+            ...process.env,
+            DSH_NOTIFY_MODE: mode,
+            DSH_NOTIFY_GROUP: TOAST_GROUP,
+            DSH_NOTIFY_AUMID: DEFAULT_TOAST_AUMID,
+            ...envExtra,
           },
-        )
-      } catch (error) {
-        diag(`Toast 启动失败: ${String(error?.message ?? error)}`)
-        return resolve()
+          windowsHide: true,
+          stdio: 'ignore',
+        },
+      )
+    } catch (error) {
+      diag(`Toast ${mode} 启动失败: ${String(error?.message ?? error)}`)
+      return resolve()
+    }
+    const finish = () => setTimeout(resolve, 150)
+    child.once('exit', finish)
+    child.once('error', (error) => {
+      diag(`Toast ${mode} 进程错误: ${String(error?.message ?? error)}`)
+      resolve()
+    })
+  })
+
+  const enqueueToastJob = (job) => {
+    toastChain = toastChain.then(() => runToastScript(job.mode, job.env)).catch(() => {})
+    return toastChain
+  }
+
+  const tagOf = (prefix, sessionId) => {
+    const hash = createHash('sha1').update(`${prefix}:${sessionId}`).digest('hex').slice(0, 12)
+    return `${prefix}-${hash}` // 形如 q-a1b2c3d4e5f6（<=16 字符，兼容所有 Win10 版本）
+  }
+
+  const showToast = ({ title, body, sound, timeoutSec, sticky, tag }) => {
+    // 限时 Toast 给 5 秒缓冲的 ExpirationTime，避免横幅卡住永不消失；常驻由 History.Remove 主动撤回。
+    const expireSec = sticky || timeoutSec <= 0
+      ? 86400
+      : Math.max(10, Math.ceil(timeoutSec * 1.5))
+    void enqueueToastJob({
+      mode: 'show',
+      env: {
+        DSH_NOTIFY_XML: buildToastXml({ title, body, launchUrl: toastLaunchUrl(), sound, timeoutSec, sticky }),
+        DSH_NOTIFY_TAG: tag || '',
+        DSH_NOTIFY_EXPIRE_SEC: String(expireSec),
+      },
+    })
+  }
+
+  const removeToast = (tag) => {
+    void enqueueToastJob({
+      mode: 'remove',
+      env: { DSH_NOTIFY_TAG: tag || '' },
+    })
+  }
+
+  const toastLaunchUrl = () => isDesktopProfile() ? 'dsh://open' : toastFallbackUrl
+
+  // ---- 提问 / 审批等待介入提醒（waterfall：只通知并 next() 放行原生卡片） ----
+  // 每个会话最多保留一张当前等待提醒；用户在页面答完、请求被取消或窗口变可见时，自动撤回残留横幅。
+  const pendingWaitTags = new Map() // sessionId -> Set<tag>
+  const recentWaitEvents = []
+
+  const trackWaitTag = (sessionId, tag, signal) => {
+    let tags = pendingWaitTags.get(sessionId)
+    if (!tags) { tags = new Set(); pendingWaitTags.set(sessionId, tags) }
+    tags.add(tag)
+    const cleanup = () => {
+      const set = pendingWaitTags.get(sessionId)
+      if (!set || !set.delete(tag)) return
+      if (set.size === 0) pendingWaitTags.delete(sessionId)
+      removeToast(tag)
+    }
+    signal?.addEventListener('abort', cleanup, { once: true })
+    return cleanup
+  }
+
+  const clearWaitsForSession = (sessionId, reason) => {
+    const tags = pendingWaitTags.get(sessionId)
+    if (!tags || tags.size === 0) return
+    pendingWaitTags.delete(sessionId)
+    for (const tag of tags) removeToast(tag)
+    diag(`${reason}，撤回会话 ${sessionId} 的残留提问/审批横幅 ${tags.size} 张`)
+  }
+
+  // 用户窗口变可见（最小化后恢复）时，不再需要常驻提醒横幅（页面里已经有原生提问卡）。
+  const visibilitySweepTimer = setInterval(() => {
+    if (isWindowVisible()) {
+      for (const sid of [...pendingWaitTags.keys()]) clearWaitsForSession(sid, '窗口已恢复可见')
+    }
+  }, 1000)
+  visibilitySweepTimer.unref?.()
+  ctx.effect(() => () => clearInterval(visibilitySweepTimer), 'dsh-notify: visibility sweep')
+
+  const notifyWait = (kind, session, title, body, signal) => {
+    try {
+      const sessionId = String(session?.id ?? '')
+      if (!sessionId) return { skipped: 'no-session' }
+      if (isSubagentSession(session)) return { skipped: 'subagent' }
+      const visible = isWindowVisible()
+      let toastFired = false
+      const tag = tagOf(kind === 'question' ? 'q' : 'a', sessionId)
+      if (!visible) {
+        toastFired = true
+        // 同一类等待提醒复用固定 Tag（新提醒直接替换旧横幅，不堆叠）
+        diag(`${kind} 等待介入且窗口不可见，发系统 Toast session=${sessionId} tag=${tag}`)
+        showToast({
+          title,
+          body,
+          sound: cfg.turnEndSound,
+          timeoutSec: cfg.waitNotifyTimeoutSec,
+          sticky: cfg.waitNotifyTimeoutSec <= 0,
+          tag,
+        })
+        trackWaitTag(sessionId, tag, signal)
+      } else {
+        // 窗口可见时若该会话之前有遗留横幅，也顺手撤掉
+        clearWaitsForSession(sessionId, '窗口可见时收到新请求')
       }
-      const finish = () => setTimeout(resolve, 350)
-      child.once('exit', finish)
-      child.once('error', (error) => {
-        diag(`Toast 进程错误: ${String(error?.message ?? error)}`)
-        resolve()
+      const entry = { at: Date.now(), kind, sessionId, title, body, visible, toastFired }
+      recentWaitEvents.push(entry)
+      if (recentWaitEvents.length > 20) recentWaitEvents.shift()
+      return entry
+    } catch (error) {
+      diag(`${kind} 提醒异常（已忽略，不影响原生提问/审批）: ${String(error?.message ?? error)}`)
+      return { error: String(error?.message ?? error) }
+    }
+  }
+
+  ctx.on('user-questions/request', async function (request, next) {
+    const session = request?.agent?.session ?? ctx.get?.('sessions')?.get?.(request?.agent?.id)
+    const sid = String(session?.id ?? request?.agent?.id ?? '')
+    if (cfg.notifyQuestion && !request?.signal?.aborted) {
+      const questions = Array.isArray(request?.questions) ? request.questions : []
+      const first = questions[0]
+      const who = session ? titleOf(String(session.id), session) : '当前会话'
+      const countNote = questions.length > 1 ? `（共 ${questions.length} 题）` : ''
+      const title = `等待你回答：${who}`
+      const body = `${clip(first?.question || first?.header || '需要你做选择', 90)}${countNote}`
+      notifyWait('question', session, title, body, request?.signal)
+    }
+    try {
+      const answer = await next()
+      // 用户已在页面作答，立刻撤回该会话的提问提醒横幅
+      if (sid) clearWaitsForSession(sid, '提问已得到回答')
+      return answer
+    } catch (error) {
+      if (sid) clearWaitsForSession(sid, '提问流程结束/中止')
+      throw error
+    }
+  }, { global: true, prepend: true })
+
+  ctx.on('approval/request', async function (req, next) {
+    const session = req?.agent?.session ?? ctx.get?.('sessions')?.get?.(req?.agent?.id)
+    const sid = String(session?.id ?? req?.agent?.id ?? '')
+    if (cfg.notifyApproval && !req?.signal?.aborted) {
+      const who = session ? titleOf(String(session.id), session) : '当前会话'
+      const tool = req?.toolName ? String(req.toolName) : '工具'
+      const reason = clip(req?.displayReason?.zh || req?.displayReason?.en || req?.reason || '', 90)
+      const title = `等待审批：${who}`
+      const body = `${tool} 请求授权${reason ? `：${reason}` : ''}，点击通知回会话处理`
+      notifyWait('approval', session, title, body, req?.signal)
+    }
+    try {
+      const outcome = await next()
+      if (sid) clearWaitsForSession(sid, '审批已得到处理')
+      return outcome
+    } catch (error) {
+      if (sid) clearWaitsForSession(sid, '审批流程结束/中止')
+      throw error
+    }
+  }, { global: true, prepend: true })
+
+  // ---- 会话完成自动提醒（turn/end → 静默合并 → 真正停下才提醒一次） ----
+  const pendingTurnTimers = new Map() // sessionId -> timer
+
+  const settleTurnNotification = (session, kind, reasonObj) => {
+    const sessionId = String(session?.id ?? '')
+    const title = kind === 'error'
+      ? `出错：${titleOf(sessionId, session)}`
+      : `已完成：${titleOf(sessionId, session)}`
+    const body = kind === 'error'
+      ? clip(reasonObj?.error?.message ?? '本轮对话异常结束', 140)
+      : clip(lastReplyText.get(sessionId) ?? '本轮回复已生成', 140)
+
+    const visible = isWindowVisible()
+    // 窗口可见时只出页面卡片；窗口最小化/不可见时只弹系统 Toast（避免同屏重复）。
+    if (visible) {
+      addNotification({
+        sessionId,
+        title,
+        body,
+        level: kind === 'error' ? 'error' : 'success',
+        timeoutSec: cfg.turnEndTimeoutSec > 0 ? cfg.turnEndTimeoutSec : 0,
+        source: '会话完成',
       })
-    })).catch(() => {})
+      recordTurnEnd({ sessionId, kind, title, body, visible, toastFired: false, skipped: 'window-visible-card-only' })
+      return
+    }
+
+    // 注意：同一会话发完成通知前，先撤掉可能还挂着的等待横幅（用户已恢复/提问已答完）。
+    clearWaitsForSession(sessionId, '会话已完成回合')
+    showToast({
+      title,
+      body,
+      sound: cfg.turnEndSound,
+      timeoutSec: cfg.turnEndTimeoutSec,
+      sticky: false,
+      tag: tagOf('done', sessionId),
+    })
+    diag(`turn/end 静默期后窗口仍不可见，发系统 Toast session=${sessionId} kind=${kind}`)
+    recordTurnEnd({ sessionId, kind, title, body, visible, toastFired: true, skipped: '' })
   }
 
   ctx.on('session/event', (session, event) => {
-    if (event?.type !== 'turn/end') return
     const sessionId = String(session?.id ?? '')
+    if (!sessionId) return
+
+    // 新一轮开始：取消上一轮挂起的静默计时器，说明工作还在连续进行，不提醒。
+    if (event?.type === 'turn/start') {
+      const timer = pendingTurnTimers.get(sessionId)
+      if (timer) {
+        clearTimeout(timer)
+        pendingTurnTimers.delete(sessionId)
+        recordTurnEnd({ sessionId, kind: 'turn/start', skipped: 'continued-next-turn' })
+      }
+      return
+    }
+
+    if (event?.type !== 'turn/end') return
     const kind = event?.data?.reason?.kind ?? ''
     const subagent = isSubagentSession(session)
-    if (!sessionId) return
     if (!cfg.notifyOnTurnEnd) {
       recordTurnEnd({ sessionId, kind, subagent, skipped: 'disabled' })
       return
@@ -404,106 +645,23 @@ export function apply(ctx, config = {}) {
       return
     }
 
-    const title = kind === 'error'
-      ? `出错：${titleOf(sessionId, session)}`
-      : `已完成：${titleOf(sessionId, session)}`
-    let body = ''
-    if (kind === 'error') {
-      body = clip(event.data?.reason?.error?.message ?? '本轮对话异常结束', 140)
-    } else {
-      body = clip(lastReplyText.get(sessionId) ?? '本轮回复已生成', 140)
-    }
-
-    // 页面内浮层始终记录（自动消失，不常驻刷屏）；窗口未聚焦时再补系统 Toast。
-    addNotification({
-      sessionId,
-      title,
-      body,
-      level: kind === 'error' ? 'error' : 'success',
-      timeoutSec: cfg.turnEndTimeoutSec > 0 ? cfg.turnEndTimeoutSec : 0,
-      source: '会话完成',
-    })
-
-    const focused = isWindowFocused()
-    let toastFired = false
-    if (!focused) {
-      const now = Date.now()
-      const lastAt = lastToastAtBySession.get(sessionId) ?? 0
-      if (now - lastAt >= TOAST_MIN_INTERVAL_MS) {
-        lastToastAtBySession.set(sessionId, now)
-        toastFired = true
-        const launchUrl = isDesktopProfile() ? 'dsh://open' : toastFallbackUrl
-        diag(`turn/end 窗口未聚焦，发系统 Toast session=${sessionId} kind=${kind}`)
-        void enqueueToast({ title, body, sound: cfg.turnEndSound }, launchUrl)
-      }
-    }
-    recordTurnEnd({ sessionId, kind, subagent, title, body, focused, toastFired, skipped: toastFired ? '' : (focused ? 'focused' : 'rate-limit') })
+    // 出错结束若主会话不再自动续跑也应尽快提醒，但同样走短暂静默期以合并连续续跑。
+    const prevTimer = pendingTurnTimers.get(sessionId)
+    if (prevTimer) clearTimeout(prevTimer)
+    const quietMs = kind === 'error' ? Math.min(cfg.turnSettleQuietMs, 1000) : cfg.turnSettleQuietMs
+    const timer = setTimeout(() => {
+      pendingTurnTimers.delete(sessionId)
+      settleTurnNotification(session, kind, event?.data?.reason)
+    }, quietMs)
+    timer.unref?.()
+    pendingTurnTimers.set(sessionId, timer)
   }, { global: true })
 
-  // ---- 提问 / 审批等待介入提醒（waterfall 监听：只通知并放行 next()，不拦截原生卡片） ----
-  const recentWaitEvents = []
-  const notifyWait = (kind, session, title, body) => {
-    try {
-      const sessionId = String(session?.id ?? '')
-      if (!sessionId) return { skipped: 'no-session' }
-      const subagent = isSubagentSession(session)
-      if (subagent) return { skipped: 'subagent' }
-      const focused = isWindowFocused()
-      let toastFired = false
-      if (!focused) {
-        const now = Date.now()
-        const lastAt = lastToastAtBySession.get(sessionId) ?? 0
-        if (now - lastAt >= TOAST_MIN_INTERVAL_MS) {
-          lastToastAtBySession.set(sessionId, now)
-          toastFired = true
-          const launchUrl = isDesktopProfile() ? 'dsh://open' : toastFallbackUrl
-          diag(`${kind} 等待介入且窗口未聚焦，发系统 Toast session=${sessionId}`)
-          void enqueueToast({
-            title,
-            body,
-            sound: cfg.turnEndSound,
-            timeoutSec: cfg.waitNotifyTimeoutSec,
-            sticky: true,
-          }, launchUrl)
-        }
-      }
-      const entry = { at: Date.now(), kind, sessionId, title, body, focused, toastFired }
-      recentWaitEvents.push(entry)
-      if (recentWaitEvents.length > 20) recentWaitEvents.shift()
-      return entry
-    } catch (error) {
-      diag(`${kind} 提醒异常（已忽略，不影响原生提问/审批）: ${String(error?.message ?? error)}`)
-      return { error: String(error?.message ?? error) }
-    }
-  }
-
-  ctx.on('user-questions/request', async function (request, next) {
-    if (cfg.notifyQuestion && !request?.signal?.aborted) {
-      const session = request?.agent?.session ?? ctx.get?.('sessions')?.get?.(request?.agent?.id)
-      const questions = Array.isArray(request?.questions) ? request.questions : []
-      const first = questions[0]
-      const who = session ? titleOf(String(session.id), session) : '当前会话'
-      const countNote = questions.length > 1 ? `（共 ${questions.length} 题）` : ''
-      const title = `等待你回答：${who}`
-      const body = `${clip(first?.question || first?.header || '需要你做选择', 90)}${countNote}`
-      notifyWait('question', session, title, body)
-    }
-    return next()
-  }, { global: true, prepend: true })
-
-  ctx.on('approval/request', async function (req, next) {
-    if (cfg.notifyApproval && !req?.signal?.aborted) {
-      const session = req?.agent?.session ?? ctx.get?.('sessions')?.get?.(req?.agent?.id)
-      const who = session ? titleOf(String(session.id), session) : '当前会话'
-      const tool = req?.toolName ? String(req.toolName) : '工具'
-      const reason = clip(req?.displayReason?.zh || req?.displayReason?.en || req?.reason || '', 90)
-      const title = `等待审批：${who}`
-      const body = `${tool} 请求授权${reason ? `：${reason}` : ''}，点击通知回会话处理`
-      notifyWait('approval', session, title, body)
-    }
-    return next()
-  }, { global: true, prepend: true })
-
+  ctx.effect(() => () => {
+    for (const timer of pendingTurnTimers.values()) clearTimeout(timer)
+    pendingTurnTimers.clear()
+    lastReplyText.clear()
+  }, 'dsh-notify: pending turn timers')
   // ---- 供 Client 半边轮询的只读端点 ----
   // DSH 0.2.2-rc.2 起 webServer.register 的 auth 默认 'required'。浏览器同源
   // 轮询自带 Cookie，state/diag/dismiss 保持默认；脚本推送没有 Cookie，
@@ -517,11 +675,8 @@ export function apply(ctx, config = {}) {
       handler: (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const sessionId = url.searchParams.get('session') ?? ''
-        const focusedParam = url.searchParams.get('focused')
-        if (focusedParam !== null) {
-          lastFocusReported = focusedParam === '1'
-          lastFocusReportAt = Date.now()
-        }
+        recordVisibility(url)
+
 
         // 本会话的通知排前面；其他会话的通知也一并给出，但带上来源标题，
         // 让「在后台会话跑完的任务」也能在当前窗口看到，同时说得清来自哪里。
@@ -572,10 +727,11 @@ export function apply(ctx, config = {}) {
           ok: true,
           config: cfg,
           focus: {
-            reported: lastFocusReported,
-            lastReportAgoMs: lastFocusReportAt ? Date.now() - lastFocusReportAt : null,
-            isWindowFocused: isWindowFocused(),
+            clients: Object.fromEntries(clientVisibility),
+            isWindowVisible: isWindowVisible(),
+            pendingTurnSessions: [...pendingTurnTimers.keys()],
           },
+
           recentTurnEnds,
           recentWaitEvents,
         }))
