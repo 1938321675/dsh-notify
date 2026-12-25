@@ -314,8 +314,28 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const openTargetSession = (sessionId) => {
+        if (!sessionId || sessionId === currentSessionId()) return
+        try {
+          // 使用 ctx.get 可选获取服务，避免在未显式声明 inject 时被宿主上下文代理拦截。
+          const uiWorkspace = ctx.get?.('uiWorkspace')
+          if (typeof uiWorkspace?.openSession === 'function') {
+            uiWorkspace.openSession(sessionId)
+            return
+          }
+          const sessions = ctx.sessions ?? ctx.get?.('sessions')
+          if (typeof sessions?.open === 'function') sessions.open(sessionId)
+        } catch (error) {
+          report(`openSession 失败: ${error?.message ?? error}`)
+        }
+      }
+
       const applyState = (state) => {
-        if (!state || !Array.isArray(state.items)) return
+        if (!state) return
+        if (typeof state.navSession === 'string' && state.navSession) {
+          openTargetSession(state.navSession)
+        }
+        if (!Array.isArray(state.items)) return
         if (Number.isFinite(state.pollMs) && state.pollMs > 0) lastPollMs = Number(state.pollMs)
         if (Number.isFinite(state.rightOffset)) {
           ensureRoot().style.right = `${state.rightOffset}px`
@@ -339,13 +359,16 @@ window.__ModuleLoader__.load({
         trim(Number.isFinite(state.maxVisible) ? Math.max(1, Number(state.maxVisible)) : 5)
       }
 
+      let stopped = false
       const poll = async () => {
+        if (stopped) return
         const session = currentSessionId()
         if (!session) {
-          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持可见性心跳最新。
+          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持可见性心跳最新，并接收跳转指令。
           syncFocusState()
           try {
-            await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`), { cache: 'no-store' })
+            const res = await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`), { cache: 'no-store' })
+            if (res.ok) applyState(await res.json())
           } catch { /* 忽略 */ }
           rendered.clear()
           dismissed.clear()
@@ -355,7 +378,7 @@ window.__ModuleLoader__.load({
         }
         syncFocusState()
         try {
-          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}`
+          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}&current=${encodeURIComponent(session)}`
           const res = await fetch(absPath(query), {
             headers: { accept: 'application/json' },
             cache: 'no-store',
@@ -372,6 +395,7 @@ window.__ModuleLoader__.load({
       }
 
       const schedule = () => {
+        if (stopped) return
         if (timer) clearTimeout(timer)
         timer = setTimeout(poll, lastPollMs)
       }
@@ -380,26 +404,46 @@ window.__ModuleLoader__.load({
       ensureRoot()
 
       // 首次挂载即开始轮询；ctx.effect 负责卸载清理，插件停用后不留残骸。
+      // 通过 window.__DSH_NOTIFY_RETIRE_PREV 单例退役钩子，防止 HMR 热替换后旧实例继续轮询污染状态。
+      if (typeof window.__DSH_NOTIFY_RETIRE_PREV === 'function') {
+        try { window.__DSH_NOTIFY_RETIRE_PREV() } catch { /* 忽略 */ }
+      }
       ctx.effect(() => {
+        stopped = false
         let focusReportTimer = null
         const onFocusEvent = () => {
           syncFocusState()
           if (focusReportTimer) clearTimeout(focusReportTimer)
           // 可见性变化立即告知宿主（150ms 内合并连续事件），让恢复窗口后也能马上撤回常驻横幅。
-          focusReportTimer = setTimeout(() => poll(), 150)
+          if (!stopped) focusReportTimer = setTimeout(() => { if (!stopped) poll() }, 150)
         }
+        // 支持非桌面 Web 场景经 hash 跳入：#dshnotify=<sessionId>
+        try {
+          const m = /#dshnotify=([^&]+)/.exec(location.hash || '')
+          if (m) {
+            openTargetSession(decodeURIComponent(m[1]))
+            history.replaceState(null, '', location.pathname + location.search)
+          }
+        } catch { /* 忽略 hash 解析异常 */ }
         syncFocusState()
         window.addEventListener('focus', onFocusEvent)
         window.addEventListener('blur', onFocusEvent)
         document.addEventListener('visibilitychange', onFocusEvent)
         poll()
-        return () => {
+
+        const stopInstance = () => {
+          if (stopped) return
+          stopped = true
           window.removeEventListener('focus', onFocusEvent)
           window.removeEventListener('blur', onFocusEvent)
           document.removeEventListener('visibilitychange', onFocusEvent)
           if (focusReportTimer) clearTimeout(focusReportTimer)
           if (timer) clearTimeout(timer)
           timer = null
+        }
+        window.__DSH_NOTIFY_RETIRE_PREV = stopInstance
+        return () => {
+          stopInstance()
           for (const entry of rendered.values()) {
             if (entry.timer) clearTimeout(entry.timer)
           }
@@ -413,8 +457,8 @@ window.__ModuleLoader__.load({
     }
 
       exports.apply = apply
-      // 声明真实依赖：uiSession / sessions 用来取当前会话，缺失时 apply 里已有兜底。
-      exports.inject = ['uiSession', 'sessions']
+      // 声明真实依赖：uiSession / sessions 用来取当前会话，uiWorkspace 用于点击通知后切到指定会话。
+      exports.inject = ['uiSession', 'sessions', 'uiWorkspace']
       exports.__test = { detectAppBase }
       earlyDiag(`factory 函数执行完成，导出键=${Object.keys(exports).join('|')}`)
       return module.exports

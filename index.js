@@ -123,25 +123,26 @@ const powershell51Path = () => {
   return join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
-function buildToastXml({ title, body, launchUrl, sound, timeoutSec, sticky = false }) {
+function buildToastXml({ title, body, launchUrl, actionUrl, sound, timeoutSec, sticky = false }) {
   const isSticky = sticky && timeoutSec <= 0
   const duration = timeoutSec > 10 || timeoutSec <= 0 ? 'long' : 'short'
   const scenario = isSticky ? ' scenario="reminder"' : ''
-  const launch = launchUrl
-    ? ` activationType="protocol" launch="${xmlEscape(launchUrl)}"`
+  // 点击横幅/主按钮走本机回环 HTTP 回调（Host 收到后记录待跳转 sessionId，并 302 唤起 dsh://open 恢复窗口，不开浏览器主页）
+  const clickTarget = actionUrl || launchUrl
+  const launch = clickTarget
+    ? ` activationType="protocol" launch="${xmlEscape(clickTarget)}"`
     : ''
-  // Windows 规定 scenario="reminder" 必须至少带一个 action 按钮，否则会被系统静默忽略而不常驻。
-  const openButton = launchUrl
-    ? `<action content="打开 DSH 处理" activationType="protocol" arguments="${xmlEscape(launchUrl)}"/>`
+  const openActionUrl = actionUrl || launchUrl
+  const openButton = openActionUrl
+    ? `<action content="打开 DSH 处理" activationType="protocol" arguments="${xmlEscape(openActionUrl)}"/>`
     : ''
   const actionsBlock = isSticky
     ? `<actions>${openButton}<action content="关闭提示" activationType="system" arguments="dismiss"/></actions>`
-    : ''
+    : (openButton ? `<actions>${openButton}</actions>` : '')
   const audio = sound ? '<audio src="ms-winsoundevent:Notification.Default"/>' : '<audio silent="true"/>'
   const bodyNode = body ? `<text hint-maxLines="3">${xmlEscape(body)}</text>` : ''
   return `<toast${launch}${scenario} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${actionsBlock}${audio}</toast>`
 }
-
 const clip = (value, max) => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
@@ -319,6 +320,28 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // ---- 当前查看的会话跟踪（由客户端上报 current=<sessionId>）与点击横幅后的待跳转请求 ----
+  const clientCurrentSession = new Map() // clientId -> { sessionId, at }
+  /** 任一可见客户端正在查看的会话集合（判断提问是否来自用户当前正在看的会话）。 */
+  const currentViewedSessions = () => {
+    const now = Date.now()
+    const set = new Set()
+    for (const [cid, info] of clientCurrentSession) {
+      if (now - info.at >= VISIBILITY_STALE_MS) { clientCurrentSession.delete(cid); continue }
+      // 只有该客户端当前可见时，它看的会话才算「用户正盯着看的会话」
+      const vis = clientVisibility.get(cid)
+      if (vis?.visible && info.sessionId) set.add(info.sessionId)
+    }
+    return set
+  }
+  // 客户端会话跳转请求：token -> { sessionId, expiresAt }
+  const pendingNavigations = new Map()
+  const queueNavigation = (sessionId) => {
+    if (!sessionId) return
+    const token = randomUUID().slice(0, 8)
+    pendingNavigations.set(token, { sessionId, expiresAt: Date.now() + 30000 })
+    for (const [k, v] of pendingNavigations) if (Date.now() > v.expiresAt) pendingNavigations.delete(k)
+  }
   // ---- 窗口可见性跟踪（只有最小化/不可见才弹系统 Toast；窗口开着即使失焦也只出页面卡片） ----
   // 按 clientId 分别记录，避免多个浏览器/窗口里某个后台标签页的轮询把可见状态覆盖掉。
   const clientVisibility = new Map() // clientId -> { visible, at }
@@ -336,12 +359,12 @@ export function apply(ctx, config = {}) {
     return false
   }
   const recordVisibility = (url) => {
-    // 兼容旧参数 focused，同时优先使用新参数 visible
-    const raw = url.searchParams.get('visible') ?? url.searchParams.get('focused')
+    const cid = url.searchParams.get('cid')
+    // 只认带 cid 且携带了 current 参数的最新版客户端心跳，避免 HMR 残留的旧实例轮询覆盖状态。
+    if (!cid || url.searchParams.get('current') === null) return
+    const raw = url.searchParams.get('visible')
     if (raw === null) return
-    const cid = url.searchParams.get('cid') || '_default'
     const now = Date.now()
-    // 同一 clientId 覆盖旧值；超时的其他客户端在 pruneClients 中淘汰
     clientVisibility.set(cid, { visible: raw === '1' || raw === 'true', at: now })
     pruneClients()
   }
@@ -430,15 +453,20 @@ export function apply(ctx, config = {}) {
     return `${prefix}-${hash}` // 形如 q-a1b2c3d4e5f6（<=16 字符，兼容所有 Win10 版本）
   }
 
-  const showToast = ({ title, body, sound, timeoutSec, sticky, tag }) => {
+  const clickCallbacks = new Map() // clickToken -> { sessionId, expiresAt }
+  let localOrigin = ''
+  const showToast = ({ title, body, sound, timeoutSec, sticky, tag, focusSessionId }) => {
     // 限时 Toast 给 5 秒缓冲的 ExpirationTime，避免横幅卡住永不消失；常驻由 History.Remove 主动撤回。
     const expireSec = sticky || timeoutSec <= 0
       ? 86400
       : Math.max(10, Math.ceil(timeoutSec * 1.5))
+    const clickToken = focusSessionId ? randomUUID().slice(0, 8) : ''
+    if (clickToken) clickCallbacks.set(clickToken, { sessionId: focusSessionId, expiresAt: Date.now() + 3600 * 1000 })
+    const actionUrl = clickToken && localOrigin ? `${localOrigin}/dsh-notify/open?t=${clickToken}` : ''
     void enqueueToastJob({
       mode: 'show',
       env: {
-        DSH_NOTIFY_XML: buildToastXml({ title, body, launchUrl: toastLaunchUrl(), sound, timeoutSec, sticky }),
+        DSH_NOTIFY_XML: buildToastXml({ title, body, launchUrl: toastLaunchUrl(), actionUrl, sound, timeoutSec, sticky }),
         DSH_NOTIFY_TAG: tag || '',
         DSH_NOTIFY_EXPIRE_SEC: String(expireSec),
       },
@@ -474,48 +502,74 @@ export function apply(ctx, config = {}) {
   }
 
   const clearWaitsForSession = (sessionId, reason) => {
+    // 清掉该会话在页面右下角对应的「等待回答 / 等待审批」常驻卡片
+    const list = bySession.get(sessionId) ?? []
+    const nextList = list.filter((item) => item.source !== '等待回答' && item.source !== '等待审批')
+    if (nextList.length !== list.length) bySession.set(sessionId, nextList)
+
     const tags = pendingWaitTags.get(sessionId)
-    if (!tags || tags.size === 0) return
-    pendingWaitTags.delete(sessionId)
-    for (const tag of tags) removeToast(tag)
-    diag(`${reason}，撤回会话 ${sessionId} 的残留提问/审批横幅 ${tags.size} 张`)
+    if (tags && tags.size > 0) {
+      pendingWaitTags.delete(sessionId)
+      for (const tag of tags) removeToast(tag)
+      diag(`${reason}，撤回会话 ${sessionId} 的残留提问/审批横幅 ${tags.size} 张`)
+    }
   }
 
-  // 用户窗口变可见（最小化后恢复）时，不再需要常驻提醒横幅（页面里已经有原生提问卡）。
+  // 窗口可见时仅撤回「当前正在看会话」的提醒横幅；后台会话的常驻横幅保留到用户处理或切到该会话。
   const visibilitySweepTimer = setInterval(() => {
-    if (isWindowVisible()) {
-      for (const sid of [...pendingWaitTags.keys()]) clearWaitsForSession(sid, '窗口已恢复可见')
+    if (!isWindowVisible()) return
+    const viewed = currentViewedSessions()
+    for (const sid of [...pendingWaitTags.keys()]) {
+      if (viewed.has(sid)) clearWaitsForSession(sid, '用户已切到该会话查看')
     }
   }, 1000)
   visibilitySweepTimer.unref?.()
   ctx.effect(() => () => clearInterval(visibilitySweepTimer), 'dsh-notify: visibility sweep')
 
+  // 分级提醒规则：
+  // 1) 窗口可见 + 提问来自用户当前正看的会话 -> 只出 DSH 右下角页面卡片（不弹系统通知）；
+  // 2) 窗口可见 + 提问来自其他后台会话 -> 弹系统 Toast（点击精准切到该会话） + 当前窗口右下角出带来源标题的页面卡片；
+  // 3) 窗口不可见（最小化/隐藏） -> 弹系统 Toast（点击唤起并精准切到该会话）。
   const notifyWait = (kind, session, title, body, signal) => {
     try {
       const sessionId = String(session?.id ?? '')
       if (!sessionId) return { skipped: 'no-session' }
       if (isSubagentSession(session)) return { skipped: 'subagent' }
       const visible = isWindowVisible()
-      let toastFired = false
+      const isCurrent = currentViewedSessions().has(sessionId)
       const tag = tagOf(kind === 'question' ? 'q' : 'a', sessionId)
-      if (!visible) {
+      let toastFired = false
+      let cardAdded = false
+
+      if (!visible || !isCurrent) {
         toastFired = true
-        // 同一类等待提醒复用固定 Tag（新提醒直接替换旧横幅，不堆叠）
-        diag(`${kind} 等待介入且窗口不可见，发系统 Toast session=${sessionId} tag=${tag}`)
+        diag(`${kind} 需系统提醒（visible=${visible}, isCurrent=${isCurrent}），发系统 Toast session=${sessionId} tag=${tag}`)
         showToast({
           title,
           body,
           sound: cfg.turnEndSound,
           timeoutSec: cfg.waitNotifyTimeoutSec,
-          sticky: cfg.waitNotifyTimeoutSec <= 0,
+          sticky: !visible && cfg.waitNotifyTimeoutSec <= 0, // 窗口可见时后台会话提问也用限时提醒（long 档），避免遮挡
           tag,
+          focusSessionId: sessionId,
         })
         trackWaitTag(sessionId, tag, signal)
-      } else {
-        // 窗口可见时若该会话之前有遗留横幅，也顺手撤掉
-        clearWaitsForSession(sessionId, '窗口可见时收到新请求')
       }
-      const entry = { at: Date.now(), kind, sessionId, title, body, visible, toastFired }
+
+      // 窗口可见时，页面右下角始终补一张提醒卡片（当前会话不标 foreign，后台会话自动带来源标题）
+      if (visible) {
+        cardAdded = true
+        addNotification({
+          sessionId,
+          title,
+          body,
+          level: kind === 'approval' ? 'warn' : 'info',
+          timeoutSec: 0, // 常驻卡片：提问还在等，卡片就留着，答完后在下一节清理
+          source: kind === 'approval' ? '等待审批' : '等待回答',
+        })
+      }
+
+      const entry = { at: Date.now(), kind, sessionId, title, body, visible, isCurrent, toastFired, cardAdded }
       recentWaitEvents.push(entry)
       if (recentWaitEvents.length > 20) recentWaitEvents.shift()
       return entry
@@ -524,7 +578,6 @@ export function apply(ctx, config = {}) {
       return { error: String(error?.message ?? error) }
     }
   }
-
   ctx.on('user-questions/request', async function (request, next) {
     const session = request?.agent?.session ?? ctx.get?.('sessions')?.get?.(request?.agent?.id)
     const sid = String(session?.id ?? request?.agent?.id ?? '')
@@ -669,6 +722,26 @@ export function apply(ctx, config = {}) {
   ctx.inject(['webServer'], (scope) => {
     const { webServer } = scope
     toastFallbackUrl = fallbackLaunchUrl(webServer)
+    localOrigin = toastFallbackUrl.replace(/\/$/, '')
+    // 点击系统 Toast 的本机回环回调：记录待跳转 sessionId，并以 HTML 立即跳转 dsh://open 唤回桌面窗口（随后自动关闭标签）。
+    scope.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/dsh-notify/open',
+      auth: 'anonymous',
+      handler: (req, res) => {
+        if (!loopbackOnly(req)) { res.writeHead(403).end(); return }
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const t = url.searchParams.get('t') ?? ''
+        const item = clickCallbacks.get(t)
+        clickCallbacks.delete(t)
+        const targetSession = item && item.expiresAt > Date.now() ? item.sessionId : ''
+        if (targetSession) queueNavigation(targetSession)
+        const desktop = isDesktopProfile()
+        const targetUrl = desktop ? 'dsh://open' : `${toastFallbackUrl}#dshnotify=${encodeURIComponent(targetSession)}`
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(`<!doctype html><meta charset="utf-8"><title>正在回到 DSH…</title><p>正在唤起 DeepSeek Harness…</p><script>(function(){location.href=${JSON.stringify(targetUrl)};setTimeout(function(){try{window.close()}catch(e){}},800)})();</script>`)
+      },
+    }), 'dsh-notify: open callback endpoint')
     scope.effect(() => webServer.register({
       kind: 'exact',
       path: '/dsh-notify/state',
@@ -676,7 +749,11 @@ export function apply(ctx, config = {}) {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const sessionId = url.searchParams.get('session') ?? ''
         recordVisibility(url)
-
+        const currentParam = url.searchParams.get('current')
+        if (currentParam !== null) {
+          const cid = url.searchParams.get('cid') || '_default'
+          clientCurrentSession.set(cid, { sessionId: currentParam, at: Date.now() })
+        }
 
         // 本会话的通知排前面；其他会话的通知也一并给出，但带上来源标题，
         // 让「在后台会话跑完的任务」也能在当前窗口看到，同时说得清来自哪里。
@@ -695,10 +772,23 @@ export function apply(ctx, config = {}) {
         const items = [...own.map((item) => ({ ...item, foreign: false })), ...others]
           .slice(-MAX_NOTIFICATIONS)
 
+        // 下发一次性跳转指令（取走即清，防止刷新后重复跳）
+        let navSession = ''
+        const navCid = url.searchParams.get('cid') || ''
+        for (const [token, nav] of pendingNavigations) {
+          if (Date.now() > nav.expiresAt) { pendingNavigations.delete(token); continue }
+          if (!nav.consumedBy || nav.consumedBy === navCid) {
+            navSession = nav.sessionId
+            if (navCid) nav.consumedBy = navCid
+            pendingNavigations.delete(token)
+            break
+          }
+        }
         const payload = {
           v: 1,
           generatedAt: Date.now(),
           pollMs: 1000,
+          navSession,
           bottomOffset: cfg.bottomOffset,
           rightOffset: cfg.rightOffset,
           maxVisible: cfg.maxVisible,
@@ -730,6 +820,7 @@ export function apply(ctx, config = {}) {
             clients: Object.fromEntries(clientVisibility),
             isWindowVisible: isWindowVisible(),
             pendingTurnSessions: [...pendingTurnTimers.keys()],
+            currentViewedSessions: [...currentViewedSessions()],
           },
 
           recentTurnEnds,
