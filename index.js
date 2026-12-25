@@ -183,26 +183,26 @@ function getNativeWindowChecker() {
     const user32 = koffi.load('user32.dll')
     const IsIconic = user32.func('bool IsIconic(void *hWnd)')
     const IsWindowVisible = user32.func('bool IsWindowVisible(void *hWnd)')
-    const GetWindowTextW = user32.func('int GetWindowTextW(void *hWnd, void *buf, int max)')
+    const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(void *hWnd, uint32 *pid)')
     const EnumWindows = user32.func('bool EnumWindows(void *cb, intptr lParam)')
     const protoCb = koffi.proto(`bool EnumCb_${randomUUID().replace(/-/g, '').slice(0, 10)}(void *hWnd, intptr lParam)`)
+    const dshMainPid = Number(process.ppid) || Number(process.pid)
     const checker = () => {
       let foundAny = false
       let anyShown = false
-      const buf = Buffer.alloc(512)
+      const pidOut = [0]
       const cb = koffi.register((hWnd) => {
-        buf.fill(0)
-        const len = GetWindowTextW(hWnd, buf, 255)
-        if (len <= 0) return true
-        const title = buf.toString('utf16le', 0, len * 2)
-        if (title.endsWith(' — DeepSeek Harness') || title.endsWith(' - DeepSeek Harness')) {
-          foundAny = true
-          if (IsWindowVisible(hWnd) && !IsIconic(hWnd)) anyShown = true
-        }
+        // 只做纯句柄属性查询（GetWindowThreadProcessId / IsWindowVisible / IsIconic 均不发送窗口消息，零死锁）
+        pidOut[0] = 0
+        GetWindowThreadProcessId(hWnd, pidOut)
+        if (pidOut[0] !== dshMainPid) return true
+        if (!IsWindowVisible(hWnd) && !IsIconic(hWnd)) return true
+        foundAny = true
+        if (IsWindowVisible(hWnd) && !IsIconic(hWnd)) anyShown = true
         return true
       }, koffi.pointer(protoCb))
       try { EnumWindows(cb, 0) } finally { try { koffi.unregister(cb) } catch {} }
-      if (!foundAny) return null // 没找到 DSH 主窗口时不据此判断（回退客户端上报）
+      if (!foundAny) return null
       return anyShown
     }
     nativeWinChecker = checker
@@ -459,11 +459,10 @@ export function apply(ctx, config = {}) {
     }
     return false
   }
-  const recordVisibility = (url) => {
-    const cid = url.searchParams.get('cid')
-    // 只认带 cid 且携带了 current 参数的最新版客户端心跳，避免 HMR 残留的旧实例轮询覆盖状态。
-    if (!cid || url.searchParams.get('current') === null) return
-    const raw = url.searchParams.get('visible')
+  const recordVisibilityFromParams = (getParam) => {
+    const cid = getParam('cid')
+    if (!cid || getParam('current') === null) return
+    const raw = getParam('visible')
     if (raw === null) return
     const now = Date.now()
     clientVisibility.set(cid, { visible: raw === '1' || raw === 'true', at: now })
@@ -536,11 +535,23 @@ export function apply(ctx, config = {}) {
       diag(`Toast ${mode} 启动失败: ${String(error?.message ?? error)}`)
       return resolve()
     }
-    const finish = () => setTimeout(resolve, 150)
-    child.once('exit', finish)
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      resolve()
+    }
+    const watchdog = setTimeout(() => {
+      diag(`Toast ${mode} 进程超过 8 秒未退出，强制终止以防堵塞队列`)
+      try { child.kill() } catch { /* 忽略 */ }
+      done()
+    }, 8000)
+    watchdog.unref?.()
+    child.once('exit', () => setTimeout(done, 100))
     child.once('error', (error) => {
       diag(`Toast ${mode} 进程错误: ${String(error?.message ?? error)}`)
-      resolve()
+      done()
     })
   })
 
@@ -549,9 +560,10 @@ export function apply(ctx, config = {}) {
     return toastChain
   }
 
-  const tagOf = (prefix, sessionId) => {
-    const hash = createHash('sha1').update(`${prefix}:${sessionId}`).digest('hex').slice(0, 12)
-    return `${prefix}-${hash}` // 形如 q-a1b2c3d4e5f6（<=16 字符，兼容所有 Win10 版本）
+  const tagOf = (prefix) => {
+    // 每条横幅使用全新唯一 tag（<=16 字符），避免 Windows 对刚 Remove 的同名 tag 静默吞掉 Show 的问题。
+    // 撤回时统一按会话记录多个 tag 逐个清理。
+    return `${prefix}-${randomUUID().replace(/-/g, '').slice(0, 8)}`
   }
 
   const clickCallbacks = new Map() // clickToken -> { sessionId, expiresAt }
@@ -587,6 +599,7 @@ export function apply(ctx, config = {}) {
   // 每个会话最多保留一张当前等待提醒；用户在页面答完、请求被取消或窗口变可见时，自动撤回残留横幅。
   const pendingWaitTags = new Map() // sessionId -> Set<tag>
   const recentWaitEvents = []
+  let lastClientNavLog = ''
 
   const trackWaitTag = (sessionId, tag, signal) => {
     let tags = pendingWaitTags.get(sessionId)
@@ -638,7 +651,7 @@ export function apply(ctx, config = {}) {
       if (isSubagentSession(session)) return { skipped: 'subagent' }
       const visible = isWindowVisible()
       const isCurrent = currentViewedSessions().has(sessionId)
-      const tag = tagOf(kind === 'question' ? 'q' : 'a', sessionId)
+      const tag = tagOf(kind === 'question' ? 'q' : 'a')
       let toastFired = false
       let cardAdded = false
 
@@ -758,7 +771,7 @@ export function apply(ctx, config = {}) {
       sound: cfg.turnEndSound,
       timeoutSec: cfg.turnEndTimeoutSec,
       sticky: false,
-      tag: tagOf('done', sessionId),
+      tag: tagOf('d'),
       focusSessionId: sessionId,
     })
     diag(`turn/end 静默期后窗口仍不可见，发系统 Toast session=${sessionId} kind=${kind}`)
@@ -853,13 +866,22 @@ export function apply(ctx, config = {}) {
     scope.effect(() => webServer.register({
       kind: 'exact',
       path: '/dsh-notify/state',
-      handler: (req, res) => {
-        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-        const sessionId = url.searchParams.get('session') ?? ''
-        recordVisibility(url)
-        const currentParam = url.searchParams.get('current')
+      async handler(req, res) {
+        let query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+        if (req.method === 'POST') {
+          try {
+            const body = await readJsonBody(req, 8192)
+            query = new URLSearchParams()
+            for (const k of ['session', 'visible', 'cid', 'current']) {
+              if (body[k] !== undefined && body[k] !== null) query.set(k, String(body[k]))
+            }
+          } catch { /* 空 body 忽略 */ }
+        }
+        const sessionId = query.get('session') ?? ''
+        recordVisibilityFromParams((k) => query.get(k))
+        const currentParam = query.get('current')
         if (currentParam !== null) {
-          const cid = url.searchParams.get('cid') || '_default'
+          const cid = query.get('cid') || '_default'
           clientCurrentSession.set(cid, { sessionId: currentParam, at: Date.now() })
         }
 
@@ -887,26 +909,32 @@ export function apply(ctx, config = {}) {
         for (const [token, nav] of pendingNavigations) {
           if (nowMs > nav.expiresAt) { pendingNavigations.delete(token); continue }
           // 如果发起请求的客户端当前已经在看目标会话，则这条导航已完成
-          const reportedCurrent = clientCurrentSession.get(navCid)?.sessionId || ''
+          const cidKey = query.get('cid') || '_default'
+          const reportedCurrent = clientCurrentSession.get(cidKey)?.sessionId || ''
           if (reportedCurrent && reportedCurrent === nav.sessionId) { pendingNavigations.delete(token); continue }
           navSession = nav.sessionId
           break
         }
-        const payload = {
-          v: 1,
-          generatedAt: Date.now(),
-          pollMs: 1000,
-          navSession,
-          bottomOffset: cfg.bottomOffset,
-          rightOffset: cfg.rightOffset,
-          maxVisible: cfg.maxVisible,
-          items,
+        try {
+          const payload = {
+            v: 1,
+            generatedAt: Date.now(),
+            pollMs: 1000,
+            navSession,
+            bottomOffset: cfg.bottomOffset,
+            rightOffset: cfg.rightOffset,
+            maxVisible: cfg.maxVisible,
+            items,
+          }
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        } catch (err) {
+          diag(`[state 500] ${String(err?.stack ?? err)}`)
+          res.writeHead(500).end()
         }
-        res.writeHead(200, {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-        })
-        res.end(JSON.stringify(payload))
       },
     }), 'dsh-notify: state endpoint')
 
@@ -935,6 +963,7 @@ export function apply(ctx, config = {}) {
 
           recentTurnEnds,
           recentWaitEvents,
+          lastClientNavLog,
         }))
       },
     }), 'dsh-notify: health endpoint')
@@ -954,7 +983,9 @@ export function apply(ctx, config = {}) {
         }
         let body = {}
         try { body = await readJsonBody(req) } catch { body = {} }
-        diag(`[client] ${String(body?.message ?? '')}`)
+        const msg = String(body?.message ?? '')
+        if (msg.includes('nav:') || msg.includes('openSession')) lastClientNavLog = `${new Date().toISOString()} ${msg}`
+        diag(`[client] ${msg}`)
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: true }))
       },

@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
       const exports = module.exports
 
       function apply(ctx) {
-        earlyDiag('apply 被调用')
+        earlyDiag('apply 被调用 v2.1（POST state + mainView + nav 修复）')
         // 与 dsh-attention 一致：直接使用同源相对根路径，避免误拼子路径前缀导致请求落到静态资源服务器（400）。
         const APP_BASE = ''
         const absPath = (p) => p
@@ -176,7 +176,7 @@ window.__ModuleLoader__.load({
         } catch { /* 诊断失败不影响主流程 */ }
       }
 
-      /** 当前正在主视图查看的会话 id：采用官方 dsh-client-ui-workspace 的 currentRowSessionId（retainedBy.mainView）口径。 */
+      /** 当前正在查看的主会话 id：优先 sessions.list.current，其次 retainedBy.mainView。 */
       const currentSessionId = () => {
         try {
           const sessions = ctx.sessions ?? ctx.get?.('sessions')
@@ -351,26 +351,20 @@ window.__ModuleLoader__.load({
       const openTargetSession = (sessionId) => {
         if (!sessionId) return
         const now = Date.now()
-        // 同一条导航指令 1.5 秒内不重复调用，防止抖动
-        if (sessionId === lastNavRequested && now - lastNavAt < 1500) return
+        if (sessionId === lastNavRequested && now - lastNavAt < 2000) return
         lastNavRequested = sessionId
         lastNavAt = now
         try {
           const uiWorkspace = ctx.uiWorkspace ?? ctx.get?.('uiWorkspace')
-          report(`执行跳转 uiWorkspace=${typeof uiWorkspace} openSession=${typeof uiWorkspace?.openSession} target=${sessionId}`)
+          report(`nav: start target=${sessionId} hasUiWorkspace=${typeof uiWorkspace?.openSession} cur=${currentSessionId()}`)
           if (typeof uiWorkspace?.openSession === 'function') {
             uiWorkspace.openSession(sessionId)
-            setTimeout(() => report(`跳转后 currentSessionId=${currentSessionId()} 目标=${sessionId}`), 500)
+            setTimeout(() => report(`nav: after500ms cur=${currentSessionId()} target=${sessionId}`), 500)
             return
           }
-          const sessions = ctx.sessions ?? ctx.get?.('sessions')
-          if (typeof sessions?.open === 'function') {
-            sessions.open(sessionId)
-            return
-          }
-          report('未找到可用的 openSession 方法')
+          report('nav: no uiWorkspace.openSession available')
         } catch (error) {
-          report(`openSession 失败: ${error?.message ?? error}`)
+          report(`nav: openSession error ${error?.message ?? error}`)
         }
       }
 
@@ -407,31 +401,31 @@ window.__ModuleLoader__.load({
       const poll = async () => {
         if (stopped) return
         const session = currentSessionId()
-        if (!session) {
-          // 没进会话时清空界面；无会话归属时仍补一次 state 请求保持可见性心跳最新，并接收跳转指令。
-          syncFocusState()
-          try {
-            const res = await fetch(absPath(`/dsh-notify/state?session=&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}&current=`), { cache: 'no-store' })
-            if (res.ok) applyState(await res.json())
-          } catch { /* 忽略 */ }
-          rendered.clear()
-          dismissed.clear()
-          if (root) root.textContent = ''
-          schedule()
-          return
-        }
         syncFocusState()
+        // 用 POST JSON 取状态：桌面壳 dsh-app://app 代理对 GET+query 会返回 400，POST 与 diag 一样稳定畅通。
+        const payload = {
+          session: session || '',
+          visible: windowVisible ? 1 : 0,
+          cid: CLIENT_ID,
+          current: session || '',
+        }
         try {
-          const query = `/dsh-notify/state?session=${encodeURIComponent(session)}&visible=${windowVisible ? 1 : 0}&cid=${encodeURIComponent(CLIENT_ID)}&current=${encodeURIComponent(session)}`
-          const res = await fetch(absPath(query), {
-            headers: { accept: 'application/json' },
+          const res = await fetch(absPath('/dsh-notify/state'), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(payload),
             cache: 'no-store',
           })
           if (res.ok) {
+    if (res.ok) {
+            if (!session) {
+              rendered.clear(); dismissed.clear(); if (root) root.textContent = ''
+            }
             applyState(await res.json())
+          }
           } else {
             const txt = await res.text().catch(() => '')
-            report(`state 非 200: ${res.status} url=${absPath(query)} body=${txt.slice(0, 120)}`)
+            report(`state 非 200: ${res.status} body=${txt.slice(0, 120)}`)
           }
         } catch (e) {
           report(`state 请求失败: ${e?.message ?? e}`)
