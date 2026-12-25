@@ -95,6 +95,9 @@ window.__ModuleLoader__.load({
 .dshn-card[data-level="success"] .dshn-dot { background: #3ecf8e; }
 .dshn-card[data-level="warn"]    .dshn-dot { background: #f5a524; }
 .dshn-card[data-level="error"]   .dshn-dot { background: #f31260; }
+.dshn-card.dshn-clickable { cursor: pointer; transition: border-color 120ms ease, transform 120ms ease; }
+.dshn-card.dshn-clickable:hover { border-color: var(--dsw-alias-brand, #4a9eff); }
+.dshn-card.dshn-clickable .dshn-meta-cta { opacity: 0.85; color: #4a9eff; }
 .dshn-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -253,6 +256,20 @@ window.__ModuleLoader__.load({
         card.dataset.level = level
         card.setAttribute('role', 'status')
 
+        // 点击卡片主体：切换到对应会话并关闭这张卡片（右上角 × 只关闭、不跳转）。
+        const canJump = Boolean(item.sessionId)
+        if (canJump) {
+          card.classList.add('dshn-clickable')
+          card.style.cursor = 'pointer'
+          card.title = item.foreign ? '点击切换到该会话' : '点击定位到对应会话'
+          card.addEventListener('click', (ev) => {
+            if (ev?.target?.closest?.('.dshn-close')) return
+            const targetSession = item.sessionId
+            dismiss(item.id, card, item.sessionId)
+            openTargetSession(targetSession)
+          })
+        }
+
         const head = document.createElement('div')
         head.className = 'dshn-head'
 
@@ -282,11 +299,17 @@ window.__ModuleLoader__.load({
           card.appendChild(body)
         }
 
-        // 来自其他会话的通知标出来源，避免并行任务时搞不清是哪件事。
+        // 来自其他会话的通知标出来源，并明确提示点击可前往。
         if (item.foreign && item.fromSession) {
           const meta = document.createElement('div')
           meta.className = 'dshn-meta'
           meta.textContent = `来自会话：${item.fromSession}`
+          if (canJump) {
+            const cta = document.createElement('span')
+            cta.className = 'dshn-meta-cta'
+            cta.textContent = '  → 点击前往'
+            meta.appendChild(cta)
+          }
           card.appendChild(meta)
         }
         if (item.source) {
