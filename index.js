@@ -204,6 +204,9 @@ export function apply(ctx, config = {}) {
   })
 
   // ---- 供 Client 半边轮询的只读端点 ----
+  // DSH 0.2.2-rc.2 起 webServer.register 的 auth 默认 'required'。浏览器同源
+  // 轮询自带 Cookie，state/diag/dismiss 保持默认；脚本推送没有 Cookie，
+  // 由 push 路由显式声明 anonymous 并以 loopbackOnly 限制本机来源。
   ctx.inject(['webServer'], (scope) => {
     const { webServer } = scope
     scope.effect(() => webServer.register({
@@ -273,6 +276,7 @@ export function apply(ctx, config = {}) {
     scope.effect(() => webServer.register({
       kind: 'exact',
       path: '/dsh-notify/push',
+      auth: 'anonymous',
       async handler(req, res) {
         if (!loopbackOnly(req)) {
           res.writeHead(403).end()
