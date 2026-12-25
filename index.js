@@ -70,8 +70,8 @@ const DEFAULT_CONFIG = {
   notifyApproval: true,
   /** 自动完成通知的页面卡片停留秒数；0 或负数表示常驻。系统 Toast 据此选 short/long。 */
   turnEndTimeoutSec: 20,
-  /** 提问/审批等待系统 Toast 的停留秒数，默认 60 秒（到期进通知中心，不会一直挂横幅）。 */
-  waitNotifyTimeoutSec: 60,
+  /** 提问/审批等待系统 Toast 的展示方式：0（默认）= 常驻横幅直到手动点击或关闭；正数按秒取系统横幅档（>10 秒约 25s，<=10 秒约 7s）。 */
+  waitNotifyTimeoutSec: 0,
   /** 系统 Toast 是否播放默认提示音。 */
   turnEndSound: true,
 }
@@ -99,14 +99,22 @@ const powershell51Path = () => {
 }
 
 function buildToastXml({ title, body, launchUrl, sound, timeoutSec, sticky = false }) {
+  const isSticky = sticky && timeoutSec <= 0
   const duration = timeoutSec > 10 || timeoutSec <= 0 ? 'long' : 'short'
-  const scenario = sticky ? ' scenario="reminder"' : ''
+  const scenario = isSticky ? ' scenario="reminder"' : ''
   const launch = launchUrl
     ? ` activationType="protocol" launch="${xmlEscape(launchUrl)}"`
     : ''
+  // Windows 规定 scenario="reminder" 必须至少带一个 action 按钮，否则会被系统静默忽略而不常驻。
+  const openButton = launchUrl
+    ? `<action content="打开 DSH 处理" activationType="protocol" arguments="${xmlEscape(launchUrl)}"/>`
+    : ''
+  const actionsBlock = isSticky
+    ? `<actions>${openButton}<action content="关闭提示" activationType="system" arguments="dismiss"/></actions>`
+    : ''
   const audio = sound ? '<audio src="ms-winsoundevent:Notification.Default"/>' : '<audio silent="true"/>'
   const bodyNode = body ? `<text hint-maxLines="3">${xmlEscape(body)}</text>` : ''
-  return `<toast${launch}${scenario} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${audio}</toast>`
+  return `<toast${launch}${scenario} duration="${duration}"><visual><binding template="ToastGeneric"><text hint-maxLines="2">${xmlEscape(title)}</text>${bodyNode}</binding></visual>${actionsBlock}${audio}</toast>`
 }
 
 const clip = (value, max) => {
@@ -152,7 +160,7 @@ export function apply(ctx, config = {}) {
     notifyQuestion: bool(config.notifyQuestion, DEFAULT_CONFIG.notifyQuestion),
     notifyApproval: bool(config.notifyApproval, DEFAULT_CONFIG.notifyApproval),
     turnEndTimeoutSec: num(config.turnEndTimeoutSec, DEFAULT_CONFIG.turnEndTimeoutSec, -1, 3600),
-    waitNotifyTimeoutSec: num(config.waitNotifyTimeoutSec, DEFAULT_CONFIG.waitNotifyTimeoutSec, 5, 3600),
+    waitNotifyTimeoutSec: num(config.waitNotifyTimeoutSec, DEFAULT_CONFIG.waitNotifyTimeoutSec, 0, 86400),
     turnEndSound: bool(config.turnEndSound, DEFAULT_CONFIG.turnEndSound),
   }
 
